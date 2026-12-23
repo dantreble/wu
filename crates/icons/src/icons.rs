@@ -101,6 +101,7 @@ pub enum IconName {
     DebugBreakpoint,
     DebugContinue,
     DebugContinueThread,
+    DebugCurrentLine,
     DebugDetach,
     DebugDisabledBreakpoint,
     DebugDisabledLogBreakpoint,

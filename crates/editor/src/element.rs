@@ -2518,6 +2518,32 @@ impl EditorElement {
         })
     }
 
+    fn layout_debug_line_arrow(
+        &self,
+        gutter: &Gutter,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if self.split_side == Some(SplitSide::Left) {
+            return None;
+        }
+
+        self.editor.update(cx, |editor, cx| {
+            let row = editor.active_debug_row(gutter.snapshot)?;
+            gutter.layout_item_skipping_folds(
+                row,
+                |_, _| {
+                    Icon::new(IconName::DebugCurrentLine)
+                        .size(IconSize::XSmall)
+                        .color(Color::Warning)
+                        .into_any_element()
+                },
+                window,
+                cx,
+            )
+        })
+    }
+
     fn layout_run_indicators(
         &self,
         gutter: &Gutter,
@@ -5363,6 +5389,10 @@ impl EditorElement {
 
             for test_indicator in layout.test_indicators.iter_mut() {
                 test_indicator.paint(window, cx);
+            }
+
+            if let Some(arrow) = layout.debug_line_arrow.as_mut() {
+                arrow.paint(window, cx);
             }
         });
     }
@@ -9412,6 +9442,12 @@ impl Element for EditorElement {
                         Vec::new()
                     };
 
+                    let debug_line_arrow = if show_breakpoints {
+                        self.layout_debug_line_arrow(&gutter, window, cx)
+                    } else {
+                        None
+                    };
+
                     let gutter_hover_button = self
                         .editor
                         .read(cx)
@@ -9682,6 +9718,7 @@ impl Element for EditorElement {
                         test_indicators,
                         bookmarks,
                         breakpoints,
+                        debug_line_arrow,
                         crease_toggles,
                         crease_trailers,
                         tab_invisible,
@@ -9897,6 +9934,7 @@ pub struct EditorLayout {
     test_indicators: Vec<AnyElement>,
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
+    debug_line_arrow: Option<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,
     expand_toggles: Vec<Option<(AnyElement, gpui::Point<Pixels>)>>,
     diff_hunk_controls: Vec<AnyElement>,

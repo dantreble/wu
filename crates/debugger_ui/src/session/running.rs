@@ -921,6 +921,9 @@ impl RunningState {
 
                         if let Some(thread_id) = thread_id {
                             this.select_thread(*thread_id, window, cx);
+                            if !window.is_window_active() {
+                                window.activate_window();
+                            }
                         }
                         if let Some(panel) = panel {
                             let id = this.session_id;

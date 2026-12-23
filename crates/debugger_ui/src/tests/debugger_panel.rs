@@ -1612,6 +1612,60 @@ async fn test_we_send_arguments_from_user_config(
 }
 
 #[gpui::test]
+async fn test_stopping_activates_window(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "First line" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+    client.on_request::<dap::requests::Threads, _>(move |_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: vec![dap::Thread {
+                id: 1,
+                name: "Thread 1".into(),
+            }],
+        })
+    });
+    client.on_request::<StackTrace, _>(move |_, _| {
+        Ok(dap::StackTraceResponse {
+            stack_frames: Vec::default(),
+            total_frames: None,
+        })
+    });
+
+    for (preserve_focus_hint, activates) in [(Some(true), false), (None, true)] {
+        cx.deactivate_window();
+        assert!(!cx.update(|window, _| window.is_window_active()));
+
+        client
+            .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+                reason: dap::StoppedEventReason::Breakpoint,
+                description: None,
+                thread_id: Some(1),
+                preserve_focus_hint,
+                text: None,
+                all_threads_stopped: Some(true),
+                hit_breakpoint_ids: None,
+            }))
+            .await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.update(|window, _| window.is_window_active()),
+            activates,
+            "preserve_focus_hint: {preserve_focus_hint:?}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut TestAppContext) {
     init_test(cx);
 

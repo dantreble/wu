@@ -4050,6 +4050,14 @@ impl Editor {
             .collect()
     }
 
+    fn active_debug_row(&self, snapshot: &DisplaySnapshot) -> Option<DisplayRow> {
+        let highlight = self
+            .highlighted_rows
+            .get(&TypeId::of::<ActiveDebugLine>())?
+            .last()?;
+        Some(highlight.range.start.to_display_point(snapshot).row())
+    }
+
     fn active_bookmarks(
         &self,
         range: Range<DisplayRow>,
