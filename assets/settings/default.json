@@ -2338,6 +2338,11 @@
   "jsx_tag_auto_close": {
     "enabled": true,
   },
+  // Other folders open in the same window whose files use this folder's
+  // language servers instead of starting their own, for example a library or
+  // engine that this project's build configuration describes. Paths are
+  // absolute or relative to this folder.
+  "language_servers_for_folders": [],
   // LSP Specific settings.
   "lsp": {
     // Specify the LSP name as a key here.

@@ -529,6 +529,7 @@ impl VsCodeSettings {
             },
             worktree: self.worktree_settings_content(),
             lsp: Default::default(),
+            language_servers_for_folders: None,
             terminal: None,
             dap: Default::default(),
             load_direnv: None,

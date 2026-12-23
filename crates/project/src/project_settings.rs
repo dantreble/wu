@@ -57,6 +57,9 @@ pub struct ProjectSettings {
     /// Common language server settings.
     pub global_lsp_settings: GlobalLspSettings,
 
+    /// Other folders whose files use this folder's language servers.
+    pub language_servers_for_folders: Vec<String>,
+
     /// Configuration for Debugger-related features
     pub dap: HashMap<DebugAdapterName, DapSettings>,
 
@@ -562,6 +565,10 @@ impl Settings for ProjectSettings {
                 .into_iter()
                 .map(|(key, value)| (LanguageServerName(key.into()), value))
                 .collect(),
+            language_servers_for_folders: project
+                .language_servers_for_folders
+                .clone()
+                .unwrap_or_default(),
             global_lsp_settings: GlobalLspSettings {
                 button: content
                     .global_lsp_settings

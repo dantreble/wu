@@ -386,6 +386,7 @@
   "Open the results in a filterable picker.": "在可筛选的选择器中打开结果。",
   "Open the results in a multibuffer.": "在多缓冲区中打开结果。",
   "Options passed to the language server at startup.\n\nRef: https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#initialize\n\nConsult the documentation for the specific language server to see which settings are supported.": "启动时传给语言服务器的选项。\n\n参考：https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#initialize\n\n请查阅具体语言服务器的文档，了解它支持哪些设置。",
+  "Other folders open in the same window whose files use this folder's\nlanguage servers instead of starting their own, for example a library\nor engine that this project's build configuration describes. Paths are\nabsolute or relative to this folder.\n\nDefault: []": "同一窗口中打开的其他文件夹，其中的文件使用此文件夹的语言服务器，而不是各自启动语言服务器，例如此项目的构建配置所描述的库或引擎。路径可以是绝对路径，也可以是相对于此文件夹的路径。\n\n默认值：[]",
   "Overrides per theme\n\nThese values will override the ones on the specified theme": "按主题覆盖\n\n这些值会覆盖指定主题中的值",
   "Place snippets at the bottom of the completion list": "将代码片段放在补全列表底部",
   "Place snippets at the top of the completion list": "将代码片段放在补全列表顶部",

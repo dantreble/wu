@@ -357,6 +357,32 @@ pub struct LocalLspStore {
     _background_diagnostics_worker: Shared<Task<()>>,
 }
 
+/// Whether two absolute folder paths name the same folder, ignoring `.`/`..`
+/// components, trailing separators and, on Windows, case and separator style.
+fn same_folder(left: &Path, right: &Path) -> bool {
+    fn normalize(path: &Path) -> Vec<String> {
+        let mut components: Vec<String> = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    components.pop();
+                }
+                other => {
+                    let text = other.as_os_str().to_string_lossy();
+                    components.push(if cfg!(windows) {
+                        text.replace('/', "\\").to_lowercase()
+                    } else {
+                        text.into_owned()
+                    });
+                }
+            }
+        }
+        components
+    }
+    normalize(left) == normalize(right)
+}
+
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
     if !worktree.entry_for_path(path)?.is_dir() {
         return None;
@@ -3125,8 +3151,14 @@ impl LocalLspStore {
             return;
         };
         let language_name = language.name();
-        let (delegate, servers) = self
-            .reuse_existing_language_server(&self.lsp_tree, &worktree, &language_name, cx)
+        let host = self.language_server_host(&worktree, cx);
+        let (delegate, servers) = if let Some(host) = &host {
+            let delegate = LocalLspAdapterDelegate::from_local_lsp(self, host, cx);
+            let servers =
+                Self::walk_host_servers(&mut self.lsp_tree, host, worktree_id, &language, cx);
+            (delegate, servers)
+        } else {
+            self.reuse_existing_language_server(&self.lsp_tree, &worktree, &language_name, cx)
             .map(|(delegate, apply)| (delegate, apply(&mut self.lsp_tree)))
             .unwrap_or_else(|| {
                 let lsp_delegate = LocalLspAdapterDelegate::from_local_lsp(self, &worktree, cx);
@@ -3144,7 +3176,10 @@ impl LocalLspStore {
                     )
                     .collect::<Vec<_>>();
                 (lsp_delegate, servers)
-            });
+            })
+        };
+        // A guest folder's servers start, and keep their workspace folder, in its host.
+        let worktree = host.unwrap_or(worktree);
         let servers_and_adapters = servers
             .into_iter()
             .filter_map(|server_node| {
@@ -3253,6 +3288,73 @@ impl LocalLspStore {
                 });
             }
         }
+    }
+
+    /// The visible folder whose `language_servers_for_folders` names
+    /// `worktree`: `worktree`'s files then use that folder's language servers,
+    /// so a project can bring an engine or library folder into the window
+    /// without a second server that lacks the project's build configuration.
+    fn language_server_host(
+        &self,
+        worktree: &Entity<Worktree>,
+        cx: &App,
+    ) -> Option<Entity<Worktree>> {
+        let guest = worktree.read(cx);
+        if !guest.is_visible() {
+            return None;
+        }
+        let guest_id = guest.id();
+        let guest_path = guest.abs_path();
+        self.worktree_store
+            .read(cx)
+            .visible_worktrees(cx)
+            .find(|host| {
+                let host = host.read(cx);
+                if host.id() == guest_id {
+                    return false;
+                }
+                let host_path = host.abs_path();
+                ProjectSettings::get(
+                    Some(SettingsLocation {
+                        worktree_id: host.id(),
+                        path: RelPath::empty(),
+                    }),
+                    cx,
+                )
+                .language_servers_for_folders
+                .iter()
+                .any(|folder| same_folder(&host_path.join(folder), &guest_path))
+            })
+    }
+
+    /// Registers `guest`'s files with the language servers at `host`'s root,
+    /// starting them in `host`'s context if they are not running yet.
+    fn walk_host_servers(
+        server_tree: &mut LanguageServerTree,
+        host: &Entity<Worktree>,
+        guest_id: WorktreeId,
+        language: &Arc<Language>,
+        cx: &mut App,
+    ) -> Vec<LanguageServerTreeNode> {
+        let delegate: Arc<dyn ManifestDelegate> =
+            Arc::new(ManifestQueryDelegate::new(host.read(cx).snapshot()));
+        let host_root = ProjectPath {
+            worktree_id: host.read(cx).id(),
+            path: RelPath::empty_arc(),
+        };
+        let nodes = server_tree
+            .walk(
+                host_root,
+                language.name(),
+                language.manifest(),
+                &delegate,
+                cx,
+            )
+            .collect::<Vec<_>>();
+        for node in &nodes {
+            server_tree.register_reused(guest_id, language.name(), node.clone());
+        }
+        nodes
     }
 
     fn reuse_existing_language_server<'lang_name>(
@@ -6099,13 +6201,22 @@ impl LspStore {
                 else {
                     continue;
                 };
+                // A guest folder's files go to the servers at its host's root.
+                let guest_id = worktree_id;
+                let host = local.language_server_host(&worktree, cx);
+                let (worktree, worktree_id) = match &host {
+                    Some(host) => (host.clone(), host.read(cx).id()),
+                    None => (worktree, worktree_id),
+                };
 
-                if let Some((_, apply)) = local.reuse_existing_language_server(
-                    rebase.server_tree(),
-                    &worktree,
-                    &language.name(),
-                    cx,
-                ) {
+                if host.is_none()
+                    && let Some((_, apply)) = local.reuse_existing_language_server(
+                        rebase.server_tree(),
+                        &worktree,
+                        &language.name(),
+                        cx,
+                    )
+                {
                     (apply)(rebase.server_tree());
                 } else if let Some(lsp_delegate) = adapters
                     .entry(worktree_id)
@@ -6114,11 +6225,14 @@ impl LspStore {
                 {
                     let delegate =
                         Arc::new(ManifestQueryDelegate::new(worktree.read(cx).snapshot()));
-                    let path = file
-                        .path()
-                        .parent()
-                        .map(Arc::from)
-                        .unwrap_or_else(|| file.path().clone());
+                    let path = if host.is_some() {
+                        RelPath::empty_arc()
+                    } else {
+                        file.path()
+                            .parent()
+                            .map(Arc::from)
+                            .unwrap_or_else(|| file.path().clone())
+                    };
                     let worktree_path = ProjectPath { worktree_id, path };
                     let abs_path = file.abs_path(cx);
                     let nodes = rebase
@@ -6130,6 +6244,15 @@ impl LspStore {
                             cx,
                         )
                         .collect::<Vec<_>>();
+                    if host.is_some() {
+                        for node in &nodes {
+                            rebase.server_tree().register_reused(
+                                guest_id,
+                                language.name(),
+                                node.clone(),
+                            );
+                        }
+                    }
                     for node in nodes {
                         let server_id = node.server_id_or_init(|disposition| {
                             let path = &disposition.path;

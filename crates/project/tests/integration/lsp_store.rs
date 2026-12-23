@@ -149,6 +149,121 @@ async fn test_diagnostic_batches_skip_paths_without_worktrees(cx: &mut TestAppCo
     }
 }
 
+async fn open_project_and_engine(
+    share: bool,
+    cx: &mut TestAppContext,
+) -> (Entity<Project>, futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>) {
+    let fs = FakeFs::new(cx.executor());
+    let settings = if share {
+        json!({ "language_servers_for_folders": [path!("/the-engine")] })
+    } else {
+        json!({})
+    };
+    fs.insert_tree(
+        path!("/the-project"),
+        json!({
+            ".wu": { "settings.json": settings.to_string() },
+            "main.rs": "fn main() {}",
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/the-engine"),
+        json!({ "src": { "engine.rs": "pub fn engine() {}" } }),
+    )
+    .await;
+
+    let project = Project::test(
+        fs,
+        [
+            path!("/the-project").as_ref(),
+            path!("/the-engine").as_ref(),
+        ],
+        cx,
+    )
+    .await;
+    cx.run_until_parked();
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    (project, fake_servers)
+}
+
+#[gpui::test]
+async fn test_guest_folder_uses_host_language_servers(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (project, mut fake_servers) = open_project_and_engine(true, cx).await;
+
+    // The engine's file opens first: the server must still start in the project.
+    let (engine_buffer, _engine_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-engine/src/engine.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let mut server = fake_servers.next().await.unwrap();
+    let (_project_buffer, _project_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-project/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        fake_servers.next().now_or_never().is_none(),
+        "the engine folder started a server of its own"
+    );
+    let mut opened = Vec::new();
+    while let Some(params) = server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .now_or_never()
+    {
+        opened.push(params.text_document.uri);
+    }
+    assert_eq!(
+        opened,
+        vec![
+            Uri::from_file_path(path!("/the-engine/src/engine.rs")).unwrap(),
+            Uri::from_file_path(path!("/the-project/main.rs")).unwrap(),
+        ]
+    );
+
+    let engine_worktree_id =
+        engine_buffer.read_with(cx, |buffer, cx| buffer.file().unwrap().worktree_id(cx));
+    project.read_with(cx, |project, cx| {
+        let lsp_store = project.lsp_store();
+        let lsp_store = lsp_store.read(cx);
+        assert_eq!(lsp_store.language_server_statuses().count(), 1);
+        assert!(!lsp_store.has_language_server_seed_for_worktree(engine_worktree_id));
+    });
+}
+
+#[gpui::test]
+async fn test_folders_without_sharing_get_their_own_language_servers(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (project, mut fake_servers) = open_project_and_engine(false, cx).await;
+
+    let _engine = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-engine/src/engine.rs"), cx)
+        })
+        .await
+        .unwrap();
+    fake_servers.next().await.unwrap();
+    let _project = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-project/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    fake_servers.next().await.unwrap();
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        assert_eq!(project.lsp_store().read(cx).language_server_statuses().count(), 2);
+    });
+}
+
 #[gpui::test]
 async fn test_removing_invisible_worktree_cleans_reused_lsp_bookkeeping(cx: &mut TestAppContext) {
     init_test(cx);

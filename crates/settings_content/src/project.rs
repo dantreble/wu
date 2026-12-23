@@ -56,6 +56,14 @@ pub struct ProjectSettingsContent {
     #[serde(default)]
     pub lsp: LspSettingsMap,
 
+    /// Other folders open in the same window whose files use this folder's
+    /// language servers instead of starting their own, for example a library
+    /// or engine that this project's build configuration describes. Paths are
+    /// absolute or relative to this folder.
+    ///
+    /// Default: []
+    pub language_servers_for_folders: Option<Vec<String>>,
+
     pub terminal: Option<ProjectTerminalSettingsContent>,
 
     /// Configuration for Debugger-related features
@@ -72,7 +80,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        terminal, load_direnv, git_hosting_providers,
+        language_servers_for_folders, terminal, load_direnv, git_hosting_providers,
     },
     defaults: { lsp, dap },
 });
