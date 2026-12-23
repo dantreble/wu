@@ -1,0 +1,75 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Unreal Engine plugin descriptor (.uplugin)",
+  "type": "object",
+  "properties": {
+    "FileVersion": { "type": "integer", "description": "Descriptor format version. 3 for current engines." },
+    "Version": { "type": "integer", "description": "Plugin version number, used for upgrades." },
+    "VersionName": { "type": "string", "description": "Version shown to users." },
+    "FriendlyName": { "type": "string" },
+    "Description": { "type": "string" },
+    "Category": { "type": "string" },
+    "CreatedBy": { "type": "string" },
+    "CreatedByURL": { "type": "string" },
+    "DocsURL": { "type": "string" },
+    "MarketplaceURL": { "type": "string" },
+    "SupportURL": { "type": "string" },
+    "EngineVersion": { "type": "string", "description": "Engine version the plugin was built for, e.g. \"5.4.0\"." },
+    "CanContainContent": { "type": "boolean" },
+    "CanContainVerse": { "type": "boolean" },
+    "IsBetaVersion": { "type": "boolean" },
+    "IsExperimentalVersion": { "type": "boolean" },
+    "Installed": { "type": "boolean" },
+    "EnabledByDefault": { "type": "boolean" },
+    "ExplicitlyLoaded": { "type": "boolean" },
+    "IsSealed": { "type": "boolean" },
+    "NoCode": { "type": "boolean" },
+    "RequiresBuildPlatform": { "type": "boolean" },
+    "SupportedPrograms": { "type": "array", "items": { "type": "string" } },
+    "SupportedTargetPlatforms": { "type": "array", "items": { "type": "string" } },
+    "Modules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "Name": { "type": "string" },
+          "Type": {
+            "enum": [
+              "Runtime", "RuntimeNoCommandlet", "RuntimeAndProgram", "CookedOnly", "UncookedOnly",
+              "Developer", "DeveloperTool", "Editor", "EditorNoCommandlet", "EditorAndProgram",
+              "Program", "ServerOnly", "ClientOnly", "ClientOnlyNoCommandlet"
+            ]
+          },
+          "LoadingPhase": {
+            "enum": [
+              "EarliestPossible", "PostConfigInit", "PostSplashScreen", "PreEarlyLoadingScreen",
+              "PreLoadingScreen", "PreDefault", "Default", "PostDefault", "PostEngineInit", "None"
+            ]
+          },
+          "AdditionalDependencies": { "type": "array", "items": { "type": "string" } },
+          "PlatformAllowList": { "type": "array", "items": { "type": "string" } },
+          "PlatformDenyList": { "type": "array", "items": { "type": "string" } },
+          "TargetAllowList": { "type": "array", "items": { "enum": ["Game", "Server", "Client", "Editor", "Program"] } },
+          "TargetDenyList": { "type": "array", "items": { "enum": ["Game", "Server", "Client", "Editor", "Program"] } }
+        },
+        "required": ["Name", "Type"]
+      }
+    },
+    "Plugins": {
+      "type": "array",
+      "description": "Plugins this plugin depends on.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "Name": { "type": "string" },
+          "Enabled": { "type": "boolean" },
+          "Optional": { "type": "boolean" },
+          "PlatformAllowList": { "type": "array", "items": { "type": "string" } },
+          "PlatformDenyList": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["Name", "Enabled"]
+      }
+    }
+  },
+  "required": ["FileVersion"]
+}

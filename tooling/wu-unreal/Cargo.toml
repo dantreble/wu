@@ -1,0 +1,30 @@
+[package]
+name = "wu-unreal"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+description = "Opens Unreal Engine projects in Wu: engine discovery, clangd compile database, build/run tasks and the Unreal specifier language server."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wu-unreal"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_lenient.workspace = true
+which.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-registry.workspace = true
+
+[dev-dependencies]
+snippet.workspace = true
+tempfile.workspace = true

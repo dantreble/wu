@@ -1,0 +1,12 @@
+id = "unreal"
+name = "Unreal Engine"
+description = "Unreal Engine support: UCLASS/UPROPERTY/UFUNCTION specifier completion and docs, reflection snippets, and .uproject/.uplugin schemas. Pair with `wu-unreal open` for engine discovery, clangd and build tasks."
+version = "0.1.0"
+schema_version = 1
+authors = ["Wu contributors"]
+repository = "https://github.com/dstrml/wu"
+snippets = "./snippets/c++.json"
+
+[language_servers.unreal-ls]
+name = "Unreal Specifiers"
+languages = ["C++"]

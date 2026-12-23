@@ -1,0 +1,744 @@
+//! Compile commands for engine modules that UnrealBuildTool leaves out of the
+//! database. A launcher engine ships its modules prebuilt, so UBT has nothing
+//! to compile for them and lists only the project's files; clangd then cannot
+//! index engine `.cpp` files. The commands are rebuilt from the project's own
+//! compiler flags, each module's include paths in the module graph, and the
+//! `Definitions.<Module>.h` the engine ships for every module.
+
+use crate::index_scope::{ModuleExport, TargetExport, normalize_dir, normalize_path};
+use crate::setup::msvc_minor_in;
+use anyhow::{Context as _, Result, bail};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::path::{Path, PathBuf};
+
+/// Source folders that only build on other platforms.
+const OTHER_PLATFORM_DIRECTORIES: &[&str] = &[
+    "android",
+    "apple",
+    "ios",
+    "linux",
+    "linuxarm64",
+    "mac",
+    "tvos",
+    "unix",
+    "visionos",
+];
+
+/// UnrealBuildTool's default size for a unity file (`NumIncludedBytesPerUnityCPP`).
+const UNITY_FILE_BYTES: u64 = 384 * 1024;
+
+pub struct CommandTemplate {
+    compiler: String,
+    directory: String,
+    flags: Vec<String>,
+    fallback_definitions: Option<String>,
+}
+
+impl CommandTemplate {
+    /// Reads the response files of one of the project's own entries.
+    pub fn from_project_entries(entries: &[Value], project_dir: &Path) -> Result<Self> {
+        let project_prefix = normalize_dir(&project_dir.to_string_lossy());
+        for entry in entries {
+            let (Some(file), Some(command), Some(directory)) = (
+                entry.get("file").and_then(Value::as_str),
+                entry.get("command").and_then(Value::as_str),
+                entry.get("directory").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if !normalize_path(file).starts_with(&project_prefix) {
+                continue;
+            }
+            let Some((compiler, response_file)) = split_command(command) else {
+                continue;
+            };
+            return Self::from_response_file(compiler, directory, &response_file);
+        }
+        bail!("no project entry with a response file to copy compiler flags from")
+    }
+
+    fn from_response_file(compiler: String, directory: &str, path: &Path) -> Result<Self> {
+        let mut flags = Vec::new();
+        let mut fallback_definitions = None;
+        for line in read_lines(path)? {
+            if let Some(shared) = line.strip_prefix('@') {
+                flags.extend(
+                    read_lines(Path::new(unquote(shared)))?
+                        .into_iter()
+                        .filter(|line| !is_unsupported_flag(line)),
+                );
+            } else if let Some(definitions) = line.strip_prefix("/FI") {
+                fallback_definitions = Some(unquote(definitions).to_string());
+            } else if !is_per_file_flag(&line) && !is_unsupported_flag(&line) {
+                flags.push(line);
+            }
+        }
+        // The project's .clangd adds these, but clangd only applies a .clangd
+        // to files under its folder, and the engine lives elsewhere.
+        flags.push("/U_MSVC_TRADITIONAL".to_string());
+        if let Some(minor) = msvc_minor_in(&compiler) {
+            flags.push(format!("-fms-compatibility-version=19.{minor}"));
+        }
+        Ok(Self {
+            compiler,
+            directory: directory.to_string(),
+            flags,
+            fallback_definitions,
+        })
+    }
+}
+
+/// `"cl.exe" @"file.rsp"` → (`"cl.exe"`, `file.rsp`).
+fn split_command(command: &str) -> Option<(String, PathBuf)> {
+    let at = command.find(" @")?;
+    let compiler = command[..at].trim().to_string();
+    let response_file = unquote(command[at + 2..].trim());
+    Some((compiler, PathBuf::from(response_file)))
+}
+
+fn unquote(text: &str) -> &str {
+    text.trim().trim_matches('"')
+}
+
+fn read_lines(path: &Path) -> Result<Vec<String>> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Flags naming the project file's own source, outputs or precompiled header.
+fn is_per_file_flag(line: &str) -> bool {
+    line.starts_with('"')
+        || [
+            "/Fo",
+            "/Fp",
+            "/Fd",
+            "/Yu",
+            "/Yc",
+            "/experimental:log",
+            "/sourceDependencies",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+}
+
+/// MSVC-only flags the project's .clangd removes.
+fn is_unsupported_flag(line: &str) -> bool {
+    line == "/FS"
+        || ["/d2", "/experimental:", "/analyze"]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+}
+
+/// Points each entry at a copy of its response files in `response_dir`, with
+/// `virtual_roots` replaced. Building the project rewrites the originals, and
+/// recent engines then use a drive that exists only while the build runs.
+pub fn copy_response_files(
+    entries: &mut [Value],
+    response_dir: &Path,
+    virtual_roots: &[(String, PathBuf)],
+) -> Result<()> {
+    if response_dir.exists() {
+        fs::remove_dir_all(response_dir)
+            .with_context(|| format!("clearing {}", response_dir.display()))?;
+    }
+    fs::create_dir_all(response_dir)?;
+    let mut copies = HashMap::new();
+    for entry in entries {
+        let Some((compiler, response_file)) = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(split_command)
+        else {
+            continue;
+        };
+        if !response_file.exists() {
+            continue;
+        }
+        let copy = copy_response_file(&response_file, response_dir, virtual_roots, &mut copies)?;
+        entry["command"] = json!(format!("{compiler} @\"{copy}\""));
+    }
+    Ok(())
+}
+
+fn copy_response_file(
+    path: &Path,
+    response_dir: &Path,
+    virtual_roots: &[(String, PathBuf)],
+    copies: &mut HashMap<String, String>,
+) -> Result<String> {
+    let key = normalize_path(&path.to_string_lossy());
+    if let Some(copy) = copies.get(&key) {
+        return Ok(copy.clone());
+    }
+    // Modules can have files of the same name.
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let target = response_dir.join(format!("{:016x}.{name}", hasher.finish()));
+    let copy = forward_slashes(&target);
+    copies.insert(key, copy.clone());
+
+    let mut lines = Vec::new();
+    for line in read_lines(path)? {
+        let line = replace_virtual_roots(&line, virtual_roots);
+        match line
+            .strip_prefix('@')
+            .map(|nested| Path::new(unquote(nested)))
+        {
+            Some(nested) if nested.exists() => {
+                let nested = copy_response_file(nested, response_dir, virtual_roots, copies)?;
+                lines.push(format!("@\"{nested}\""));
+            }
+            _ => lines.push(line),
+        }
+    }
+    fs::write(&target, lines.join("\n"))
+        .with_context(|| format!("writing {}", target.display()))?;
+    Ok(copy)
+}
+
+fn replace_virtual_roots(line: &str, virtual_roots: &[(String, PathBuf)]) -> String {
+    let mut line = line.to_string();
+    for (root, directory) in virtual_roots {
+        let directory = format!("{}/", forward_slashes(directory).trim_end_matches('/'));
+        line = line
+            .replace(&format!("{}/", root.replace('\\', "/")), &directory)
+            .replace(&format!("{}\\", root.replace('/', "\\")), &directory);
+    }
+    line
+}
+
+pub struct EngineEntries {
+    /// One entry per source file, which gives a file its flags when opened.
+    pub entries: Vec<Value>,
+    /// Files that include many sources each, like UBT's unity builds. Indexing
+    /// these parses the headers once per group instead of once per source.
+    pub unity_entries: Vec<Value>,
+    pub modules: usize,
+}
+
+/// Entries for every engine module in `module_names` that has none in
+/// `existing`. Writes one response file per module into `response_dir`.
+pub fn engine_entries(
+    export: &TargetExport,
+    module_names: &HashSet<String>,
+    existing: &[Value],
+    engine_root: &Path,
+    platform: &str,
+    template: &CommandTemplate,
+    response_dir: &Path,
+) -> Result<EngineEntries> {
+    let engine_prefix = normalize_dir(&engine_root.to_string_lossy());
+    let covered = covered_directories(existing);
+    if response_dir.exists() {
+        fs::remove_dir_all(response_dir)
+            .with_context(|| format!("clearing {}", response_dir.display()))?;
+    }
+    fs::create_dir_all(response_dir)?;
+
+    let mut names: Vec<&String> = module_names.iter().collect();
+    names.sort();
+    let mut entries = Vec::new();
+    let mut unity_entries = Vec::new();
+    let mut modules = 0;
+    for name in names {
+        let Some(module) = export.modules().get(name) else {
+            continue;
+        };
+        let directory = normalize_dir(&module.directory);
+        if module.r#type != "CPlusPlus"
+            || !directory.starts_with(&engine_prefix)
+            || covered.contains(&directory)
+        {
+            continue;
+        }
+        let module_dir = Path::new(&module.directory);
+        let mut sources = Vec::new();
+        collect_sources(module_dir, &mut sources)?;
+        if sources.is_empty() {
+            continue;
+        }
+        sources.sort();
+
+        let response_file = response_dir.join(format!("{name}.rsp"));
+        let mut lines = template.flags.clone();
+        for include in module_include_directories(export, name, module, platform) {
+            lines.push(format!("/I \"{}\"", forward_slashes(&include)));
+        }
+        let mut forced_includes: Vec<String> =
+            module_forced_includes(name, module_dir, engine_root, platform)
+                .iter()
+                .map(|path| forward_slashes(path))
+                .collect();
+        if forced_includes.is_empty() {
+            forced_includes.extend(template.fallback_definitions.clone());
+        }
+        // A borrowed module's Definitions.<Module>.h includes the owner's
+        // SharedDefinitions header by bare name, so its folder must be searched.
+        for include in &forced_includes {
+            if let Some(folder) = include.rsplit_once('/').map(|(folder, _)| folder) {
+                lines.push(format!("/I \"{folder}\""));
+            }
+        }
+        for include in forced_includes {
+            lines.push(format!("/FI\"{include}\""));
+        }
+        fs::write(&response_file, lines.join("\n"))
+            .with_context(|| format!("writing {}", response_file.display()))?;
+
+        let response_file = forward_slashes(&response_file);
+        let entry = |path: &Path| {
+            let file = forward_slashes(path);
+            json!({
+                "file": file,
+                "directory": template.directory,
+                "command": format!("{} @\"{response_file}\" \"{file}\"", template.compiler),
+            })
+        };
+        for (index, group) in unity_groups(&sources)?.into_iter().enumerate() {
+            let unity_file = response_dir.join(format!("Module.{name}.{}.cpp", index + 1));
+            let includes: String = group
+                .iter()
+                .map(|source| format!("#include \"{}\"\n", forward_slashes(source)))
+                .collect();
+            fs::write(&unity_file, includes)
+                .with_context(|| format!("writing {}", unity_file.display()))?;
+            unity_entries.push(entry(&unity_file));
+        }
+        entries.extend(sources.iter().map(|source| entry(source)));
+        modules += 1;
+    }
+    Ok(EngineEntries {
+        entries,
+        unity_entries,
+        modules,
+    })
+}
+
+/// Splits a module's sources, in order, into groups of about `UNITY_FILE_BYTES`.
+fn unity_groups(sources: &[PathBuf]) -> Result<Vec<Vec<&PathBuf>>> {
+    let mut groups: Vec<Vec<&PathBuf>> = Vec::new();
+    let mut group_bytes = 0;
+    for source in sources {
+        let bytes = fs::metadata(source)
+            .with_context(|| format!("reading {}", source.display()))?
+            .len();
+        match groups.last_mut() {
+            Some(group) if group_bytes + bytes <= UNITY_FILE_BYTES => {
+                group.push(source);
+                group_bytes += bytes;
+            }
+            _ => {
+                groups.push(vec![source]);
+                group_bytes = bytes;
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// Every directory that holds, at any depth, a file already in the database.
+fn covered_directories(entries: &[Value]) -> HashSet<String> {
+    let mut covered = HashSet::new();
+    for file in entries
+        .iter()
+        .filter_map(|entry| entry.get("file").and_then(Value::as_str))
+    {
+        let file = normalize_path(file);
+        let mut end = file.len();
+        while let Some(slash) = file[..end].rfind('/') {
+            if !covered.insert(file[..=slash].to_string()) {
+                break;
+            }
+            end = slash;
+        }
+    }
+    covered
+}
+
+fn collect_sources(directory: &Path, sources: &mut Vec<PathBuf>) -> Result<()> {
+    let entries =
+        fs::read_dir(directory).with_context(|| format!("reading {}", directory.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if OTHER_PLATFORM_DIRECTORIES.contains(&name.as_str()) || has_build_rules(&path)? {
+                continue;
+            }
+            collect_sources(&path, sources)?;
+        } else if path.extension().is_some_and(|extension| extension == "cpp") {
+            sources.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// A nested module: its files get that module's own include paths.
+fn has_build_rules(directory: &Path) -> Result<bool> {
+    for entry in fs::read_dir(directory)? {
+        if entry?.file_name().to_string_lossy().ends_with(".Build.cs") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The module's own include paths, then the public ones of every module it
+/// can include from, following public dependencies the way UBT does.
+fn module_include_directories(
+    export: &TargetExport,
+    name: &str,
+    module: &ModuleExport,
+    platform: &str,
+) -> Vec<PathBuf> {
+    let module_dir = Path::new(&module.directory);
+    let mut includes: Vec<PathBuf> = Vec::new();
+    includes.push(module_dir.to_path_buf());
+    includes.extend(
+        module
+            .private_include_paths
+            .iter()
+            .chain(&module.internal_include_paths)
+            .chain(&module.public_include_paths)
+            .chain(&module.public_system_include_paths)
+            .map(PathBuf::from),
+    );
+    includes.extend(generated_directories(name, module_dir, platform));
+
+    let mut visited: HashSet<&str> = HashSet::from([name]);
+    let mut queue: VecDeque<&str> = module
+        .public_dependency_modules
+        .iter()
+        .chain(&module.private_dependency_modules)
+        .chain(&module.public_include_path_modules)
+        .chain(&module.private_include_path_modules)
+        .map(String::as_str)
+        .collect();
+    while let Some(dependency_name) = queue.pop_front() {
+        if !visited.insert(dependency_name) {
+            continue;
+        }
+        let Some(dependency) = export.modules().get(dependency_name) else {
+            continue;
+        };
+        includes.extend(
+            dependency
+                .public_include_paths
+                .iter()
+                .chain(&dependency.public_system_include_paths)
+                .chain(&dependency.internal_include_paths)
+                .map(PathBuf::from),
+        );
+        includes.extend(generated_directories(
+            dependency_name,
+            Path::new(&dependency.directory),
+            platform,
+        ));
+        queue.extend(
+            dependency
+                .public_dependency_modules
+                .iter()
+                .chain(&dependency.public_include_path_modules)
+                .map(String::as_str),
+        );
+    }
+
+    let mut seen = HashSet::new();
+    includes.retain(|include| seen.insert(normalize_path(&include.to_string_lossy())));
+    includes
+}
+
+/// The engine or plugin folder that owns a module: the parent of its `Source`.
+fn module_root(module_dir: &Path) -> Option<&Path> {
+    module_dir
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "Source"))
+        .and_then(Path::parent)
+}
+
+fn generated_directories(name: &str, module_dir: &Path, platform: &str) -> Vec<PathBuf> {
+    let Some(root) = module_root(module_dir) else {
+        return Vec::new();
+    };
+    let inc = root
+        .join("Intermediate/Build")
+        .join(platform)
+        .join("UnrealEditor/Inc")
+        .join(name);
+    ["UHT", "VNI"]
+        .iter()
+        .map(|kind| inc.join(kind))
+        .filter(|directory| directory.is_dir())
+        .collect()
+}
+
+/// The folder where UBT left a module's generated Definitions and PCH headers.
+fn module_build_directory(root: &Path, name: &str, platform: &str) -> Option<PathBuf> {
+    let build = root.join("Intermediate/Build").join(platform);
+    [build.join("x64"), build]
+        .into_iter()
+        .map(|base| base.join("UnrealEditor/Development").join(name))
+        .find(|directory| directory.is_dir())
+}
+
+/// What UBT force-includes when it builds the module: its private PCH wrapper
+/// (which includes the module's Definitions.h), or the shared PCH it borrows
+/// followed by its own Definitions.<Module>.h, or just Definitions.h.
+fn module_forced_includes(
+    name: &str,
+    module_dir: &Path,
+    engine_root: &Path,
+    platform: &str,
+) -> Vec<PathBuf> {
+    let Some(directory) =
+        module_root(module_dir).and_then(|root| module_build_directory(root, name, platform))
+    else {
+        return Vec::new();
+    };
+    let private_pch = directory.join(format!("PCH.{name}.h"));
+    if private_pch.is_file() {
+        return vec![private_pch];
+    }
+    let shared_definitions = directory.join(format!("Definitions.{name}.h"));
+    if shared_definitions.is_file() {
+        let mut includes = Vec::new();
+        if let Some(shared_pch) = shared_pch_for(&shared_definitions, engine_root, platform) {
+            includes.push(shared_pch);
+        }
+        includes.push(shared_definitions);
+        return includes;
+    }
+    let definitions = directory.join("Definitions.h");
+    if definitions.is_file() {
+        vec![definitions]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `Definitions.UMG.h` starts with `#include "SharedDefinitions.Engine.Cpp20.h"`,
+/// naming the module whose shared PCH UMG builds with: `SharedPCH.Engine.Cpp20.h`.
+fn shared_pch_for(definitions: &Path, engine_root: &Path, platform: &str) -> Option<PathBuf> {
+    let contents = fs::read_to_string(definitions).ok()?;
+    let shared = contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("#include \"SharedDefinitions."))?
+        .strip_suffix(".h\"")?;
+    let (owner, _variant) = shared.split_once('.')?;
+    let owner_directory = module_build_directory(&engine_root.join("Engine"), owner, platform)?;
+    let header = owner_directory.join(format!("SharedPCH.{shared}.h"));
+    header.is_file().then_some(header)
+}
+
+fn forward_slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[test]
+    fn copies_response_files_with_real_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("Game");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            project.join("Game.Shared.rsp"),
+            r#"/I "Z:/UEVFS/Root/Engine/Source""#,
+        )
+        .unwrap();
+        let response_file = project.join("Game.cpp.obj.rsp");
+        let build = r#""Z:/UEVFS/Game/Game.cpp"
+@"Z:/UEVFS/Game/Game.Shared.rsp"
+/Fo"Z:\UEVFS\Game\Game.obj""#;
+        fs::write(&response_file, build).unwrap();
+        let mut entries = vec![json!({
+            "file": "Game.cpp",
+            "command": format!("\"cl.exe\" @\"{}\" ", response_file.display()),
+        })];
+        let roots = [
+            (r"Z:\UEVFS\Game".to_string(), project.clone()),
+            (r"Z:\UEVFS\Root".to_string(), PathBuf::from("C:/UE")),
+        ];
+
+        let response_dir = dir.path().join("copies");
+        copy_response_files(&mut entries, &response_dir, &roots).unwrap();
+        fs::write(&response_file, "rewritten by a build").unwrap();
+
+        let (compiler, copy) = split_command(entries[0]["command"].as_str().unwrap()).unwrap();
+        assert_eq!(compiler, "\"cl.exe\"");
+        let lines = read_lines(&copy).unwrap();
+        let project = forward_slashes(&project);
+        assert_eq!(lines[0], format!("\"{project}/Game.cpp\""));
+        assert!(lines[2].starts_with(&format!("/Fo\"{project}/Game")));
+        let shared = Path::new(unquote(lines[1].strip_prefix('@').unwrap()));
+        assert!(shared.starts_with(&response_dir), "{}", shared.display());
+        assert_eq!(read_lines(shared).unwrap(), [r#"/I "C:/UE/Engine/Source""#]);
+    }
+
+    #[test]
+    fn groups_sources_by_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources: Vec<PathBuf> = [200, 100, 200, 500, 10]
+            .iter()
+            .enumerate()
+            .map(|(index, kilobytes)| {
+                let path = dir.path().join(format!("{index}.cpp"));
+                write(&path, &" ".repeat(kilobytes * 1024));
+                path
+            })
+            .collect();
+        let sizes: Vec<usize> = unity_groups(&sources)
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .collect();
+        assert_eq!(sizes, [2, 1, 1, 1], "an oversized file gets its own group");
+    }
+
+    #[test]
+    fn builds_entries_for_prebuilt_engine_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("UE");
+        let engine = engine_root.join("Engine");
+        let project = dir.path().join("Game");
+        let source = engine.join("Source/Runtime");
+        let development = engine.join("Intermediate/Build/Win64/x64/UnrealEditor/Development");
+        let compiler = "\"C:/VS/MSVC/14.50.1/bin/cl.exe\"";
+
+        write(&source.join("Foo/Foo.Build.cs"), "");
+        write(&source.join("Foo/Private/Foo.cpp"), "");
+        write(&source.join("Foo/Private/Mac/FooMac.cpp"), "");
+        write(&source.join("Foo/Nested/Nested.Build.cs"), "");
+        write(&source.join("Foo/Nested/Nested.cpp"), "");
+        write(&source.join("Foo/Public/Foo.h"), "");
+        write(&source.join("Core/Private/Covered.cpp"), "");
+        // Foo borrows Core's shared PCH.
+        write(
+            &development.join("Foo/Definitions.Foo.h"),
+            "#include \"SharedDefinitions.Core.Cpp20.h\"\n",
+        );
+        write(&development.join("Core/SharedPCH.Core.Cpp20.h"), "");
+        std::fs::create_dir_all(engine.join("Intermediate/Build/Win64/UnrealEditor/Inc/Core/UHT"))
+            .unwrap();
+
+        let intermediate = project.join("Intermediate");
+        write(
+            &intermediate.join("Game.Shared.rsp"),
+            "/std:c++20\n/d2ExtendedWarningInfo\n/I \".\"\n",
+        );
+        write(
+            &intermediate.join("Game.cpp.obj.rsp"),
+            &format!(
+                "\"{}\"\n@\"{}\"\n/FI\"Definitions.h\"\n/Fo\"Game.obj\"\n/TP\n",
+                project.join("Source/Game.cpp").display(),
+                intermediate.join("Game.Shared.rsp").display()
+            ),
+        );
+        let existing = vec![
+            json!({
+                "file": project.join("Source/Game.cpp").to_string_lossy(),
+                "directory": source.to_string_lossy(),
+                "command": format!("{compiler} @\"{}\"", intermediate.join("Game.cpp.obj.rsp").display()),
+            }),
+            json!({ "file": source.join("Core/Private/Covered.cpp").to_string_lossy() }),
+        ];
+        let export: TargetExport = serde_json::from_value(json!({ "Modules": {
+            "Foo": {
+                "Directory": source.join("Foo"),
+                "Type": "CPlusPlus",
+                "PrivateIncludePaths": [source.join("Foo/Private")],
+                "PublicDependencyModules": ["Core"],
+            },
+            "Core": {
+                "Directory": source.join("Core"),
+                "Type": "CPlusPlus",
+                "PublicIncludePaths": [source.join("Core/Public")],
+            },
+        }}))
+        .unwrap();
+
+        let template = CommandTemplate::from_project_entries(&existing, &project).unwrap();
+        let response_dir = dir.path().join("rsp");
+        let result = engine_entries(
+            &export,
+            &HashSet::from(["Foo".to_string(), "Core".to_string()]),
+            &existing,
+            &engine_root,
+            "Win64",
+            &template,
+            &response_dir,
+        )
+        .unwrap();
+
+        assert_eq!(result.modules, 1, "Core already has entries");
+        let files: Vec<&str> = result
+            .entries
+            .iter()
+            .map(|entry| entry["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(files.len(), 1, "no Mac or nested-module files: {files:?}");
+        assert!(files[0].ends_with("Foo/Private/Foo.cpp"));
+        assert!(
+            result.entries[0]["command"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{compiler} @\""))
+        );
+
+        assert_eq!(result.unity_entries.len(), 1);
+        let unity = fs::read_to_string(response_dir.join("Module.Foo.1.cpp")).unwrap();
+        assert_eq!(unity, format!("#include \"{}\"\n", files[0]));
+        assert_eq!(
+            result.unity_entries[0]["command"].as_str().unwrap(),
+            result.entries[0]["command"].as_str().unwrap().replace(
+                files[0],
+                &forward_slashes(&response_dir.join("Module.Foo.1.cpp"))
+            )
+        );
+
+        let response = fs::read_to_string(response_dir.join("Foo.rsp")).unwrap();
+
+        assert!(response.contains("/std:c++20") && response.contains("/TP"));
+        assert!(!response.contains("/d2"), "{response}");
+        assert!(response.contains("-fms-compatibility-version=19.50"));
+        assert!(
+            !response.lines().any(|line| line.starts_with("/Fo\""))
+                && !response.contains("Game.cpp"),
+            "{response}"
+        );
+        assert!(response.contains("Foo/Private\""));
+        assert!(response.contains("Core/Public\""));
+        assert!(response.contains("Inc/Core/UHT\""));
+        let shared_pch = response.find("SharedPCH.Core.Cpp20.h").expect("shared PCH");
+        let definitions = response
+            .find("Definitions.Foo.h")
+            .expect("Definitions.Foo.h");
+        assert!(
+            shared_pch < definitions,
+            "shared PCH comes first: {response}"
+        );
+        assert!(
+            response.contains("Development/Core\""),
+            "the owner's folder is searched: {response}"
+        );
+    }
+}

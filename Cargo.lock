@@ -15896,6 +15896,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wu-unreal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirs",
+ "serde",
+ "serde_json",
+ "serde_json_lenient",
+ "snippet",
+ "tempfile",
+ "which",
+ "windows-registry 0.6.1",
+]
+
+[[package]]
 name = "wu_actions"
 version = "0.1.0"
 dependencies = [
@@ -16340,6 +16356,13 @@ name = "zed_test_extension"
 version = "0.1.0"
 dependencies = [
  "zed_extension_api 0.8.0",
+]
+
+[[package]]
+name = "zed_unreal"
+version = "0.1.0"
+dependencies = [
+ "zed_extension_api 0.7.0",
 ]
 
 [[package]]

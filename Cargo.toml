@@ -182,12 +182,14 @@ members = [
     "extensions/html",
     "extensions/proto",
     "extensions/test-extension",
+    "extensions/unreal",
 
     #
     # Tooling
     #
 
     "tooling/perf",
+    "tooling/wu-unreal",
     "tooling/xtask",
 ]
 default-members = ["crates/wu"]

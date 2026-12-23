@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Unreal Engine project descriptor (.uproject)",
+  "type": "object",
+  "properties": {
+    "FileVersion": { "type": "integer", "description": "Descriptor format version. 3 for current engines." },
+    "EngineAssociation": {
+      "type": "string",
+      "description": "Engine this project uses: a launcher version (\"5.4\"), a source-build GUID, a relative path, or empty when the project lives inside the engine tree."
+    },
+    "Category": { "type": "string" },
+    "Description": { "type": "string" },
+    "Modules": { "type": "array", "items": { "$ref": "#/definitions/module" } },
+    "Plugins": { "type": "array", "items": { "$ref": "#/definitions/pluginReference" } },
+    "TargetPlatforms": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Platforms this project targets. Empty means all."
+    },
+    "AdditionalRootDirectories": { "type": "array", "items": { "type": "string" } },
+    "AdditionalPluginDirectories": { "type": "array", "items": { "type": "string" } },
+    "DisableEnginePluginsByDefault": { "type": "boolean" },
+    "IsEnterpriseProject": { "type": "boolean" },
+    "EpicSampleNameHash": { "type": ["integer", "string"] }
+  },
+  "required": ["FileVersion"],
+  "definitions": {
+    "module": {
+      "type": "object",
+      "properties": {
+        "Name": { "type": "string", "description": "Module name; matches Source/<Name>/<Name>.Build.cs." },
+        "Type": {
+          "enum": [
+            "Runtime", "RuntimeNoCommandlet", "RuntimeAndProgram", "CookedOnly", "UncookedOnly",
+            "Developer", "DeveloperTool", "Editor", "EditorNoCommandlet", "EditorAndProgram",
+            "Program", "ServerOnly", "ClientOnly", "ClientOnlyNoCommandlet"
+          ],
+          "description": "Which targets load the module."
+        },
+        "LoadingPhase": {
+          "enum": [
+            "EarliestPossible", "PostConfigInit", "PostSplashScreen", "PreEarlyLoadingScreen",
+            "PreLoadingScreen", "PreDefault", "Default", "PostDefault", "PostEngineInit", "None"
+          ],
+          "description": "When the module is loaded during startup."
+        },
+        "AdditionalDependencies": { "type": "array", "items": { "type": "string" } },
+        "PlatformAllowList": { "type": "array", "items": { "type": "string" } },
+        "PlatformDenyList": { "type": "array", "items": { "type": "string" } },
+        "TargetAllowList": { "type": "array", "items": { "enum": ["Game", "Server", "Client", "Editor", "Program"] } },
+        "TargetDenyList": { "type": "array", "items": { "enum": ["Game", "Server", "Client", "Editor", "Program"] } },
+        "TargetConfigurationAllowList": { "type": "array", "items": { "enum": ["Debug", "DebugGame", "Development", "Shipping", "Test"] } },
+        "TargetConfigurationDenyList": { "type": "array", "items": { "enum": ["Debug", "DebugGame", "Development", "Shipping", "Test"] } },
+        "HasExplicitPlatforms": { "type": "boolean" }
+      },
+      "required": ["Name", "Type"]
+    },
+    "pluginReference": {
+      "type": "object",
+      "properties": {
+        "Name": { "type": "string" },
+        "Enabled": { "type": "boolean" },
+        "Optional": { "type": "boolean" },
+        "Description": { "type": "string" },
+        "MarketplaceURL": { "type": "string" },
+        "PlatformAllowList": { "type": "array", "items": { "type": "string" } },
+        "PlatformDenyList": { "type": "array", "items": { "type": "string" } },
+        "TargetAllowList": { "type": "array", "items": { "type": "string" } },
+        "TargetDenyList": { "type": "array", "items": { "type": "string" } },
+        "SupportedTargetPlatforms": { "type": "array", "items": { "type": "string" } },
+        "HasExplicitPlatforms": { "type": "boolean" }
+      },
+      "required": ["Name", "Enabled"]
+    }
+  }
+}
