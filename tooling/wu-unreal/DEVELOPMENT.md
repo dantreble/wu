@@ -14,7 +14,9 @@ covers using it.
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |
 | `language_servers_for_folders` setting | `crates/project/src/lsp_store.rs` |
 | Arrow at the debugger's current line | `crates/editor/src/element.rs`, `layout_debug_line_arrow` |
-| Coming forward on a stop | `crates/debugger_ui/src/session/running.rs` |
+| Coming forward on a stop | `crates/debugger_ui/src/session/running.rs`, `activate` in `crates/gpui_windows/src/window.rs` |
+| `wu --save-all` | `crates/cli/src/main.rs`, `save_edited_files` in `crates/wu/src/wu/open_listener.rs` |
+| Run buttons on automation tests | tags in `crates/grammars/src/cpp/runnables.scm`, tasks in `automation_test_tasks`, debug locator in the extension |
 
 ## Building on Windows
 
@@ -66,18 +68,20 @@ this work.
   the PDB. LLDB's scripted frame providers were tried first and crashed.
 - **clangd shows 0% for a couple of minutes** on opening a project it has already
   indexed. It is loading the saved index, not starting again.
+- **Live Coding never calls `SaveAllOpenDocuments`**, and has no delegate for the
+  start of a compile. The plugin instead waits inside the log line "Starting Live
+  Coding compile.", which the engine writes on the thread the compiler is waiting
+  for. Read from the 5.9 source; if an engine changes that text, the save stops
+  happening without an error.
 - **Release tags must not start with `v`**, which starts the release workflow.
 
 ## Open problems
 
 - **Indexing the engine for the first time is slow.** The index is not shared
   between projects or PCs. `--index project` skips engine `.cpp` files.
-- **Coming forward can fail and stay failed.** If Windows refuses once,
-  `SetActiveWindow` still marks Wu as active, so `is_window_active()` is wrong and
-  later stops skip the request. Calling `activate_window` on every stop, and
-  returning early in `activate` (`crates/gpui_windows/src/window.rs`) when
-  `GetForegroundWindow()` is already this window, should fix it.
 - **Not tried yet:** the `DebugGame` scenario, and a source build of the engine
-  with the current debugger script.
+  with the current debugger script. Also saving before Live Coding, coming forward
+  again after Windows refuses once, and running and debugging automation tests:
+  these were written without an Unreal Editor or a Windows build at hand.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.
