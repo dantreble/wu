@@ -109,9 +109,14 @@ impl Index {
     }
 
     pub fn contains(&self, path: &str) -> bool {
-        self.folders
-            .iter()
-            .any(|folder| path_is_under(path, &normalize(folder)))
+        self.folders.iter().any(|folder| {
+            let folder = normalize(folder);
+            path_is_under(path, &folder)
+                && path
+                    .get(folder.len()..)
+                    .and_then(|path| path.rsplit_once('/'))
+                    .is_none_or(|(parents, _)| !parents.split('/').any(is_skipped_folder))
+        })
     }
 
     /// Makes one file's entry match `contents`, or drops it when `None`.
@@ -552,9 +557,7 @@ fn list_folder(folder: &Path, subfolders: &mut Vec<PathBuf>, files: &mut Vec<Fil
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if file_type.is_dir() {
-            if !name.starts_with('.')
-                && !SKIPPED_FOLDERS.contains(&name.to_ascii_lowercase().as_str())
-            {
+            if !is_skipped_folder(&name) {
                 subfolders.push(entry.path());
             }
         } else if is_source_file(&name)
@@ -575,7 +578,16 @@ fn list_folder(folder: &Path, subfolders: &mut Vec<PathBuf>, files: &mut Vec<Fil
     }
 }
 
+fn is_skipped_folder(name: &str) -> bool {
+    name.starts_with('.') || SKIPPED_FOLDERS.contains(&name.to_ascii_lowercase().as_str())
+}
+
 pub fn is_source_file(name: &str) -> bool {
+    let lowercase = name.to_ascii_lowercase();
+    // UnrealHeaderTool repeats every reflected name in these.
+    if lowercase.ends_with(".gen.cpp") || lowercase.ends_with(".generated.h") {
+        return false;
+    }
     name.rsplit_once('.').is_some_and(|(_, extension)| {
         EXTENSIONS
             .iter()
@@ -892,6 +904,19 @@ mod tests {
         code.update_file(&normalize(&header), None);
         code.prepare().unwrap();
         assert!(code.symbols_named("UDraft").is_empty());
+    }
+
+    #[test]
+    fn leaves_out_generated_files_that_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut code = fixture(directory.path());
+        let hidden = directory.path().join("Source/Intermediate/Hidden.h");
+        code.update_file(&normalize(&hidden), Some(b"class UHidden {};"));
+        code.prepare().unwrap();
+        assert!(code.symbols_named("UHidden").is_empty());
+        assert!(!is_source_file("Weapon.gen.cpp"));
+        assert!(!is_source_file("Weapon.Generated.h"));
+        assert!(is_source_file("Weapon.h"));
     }
 
     #[test]
