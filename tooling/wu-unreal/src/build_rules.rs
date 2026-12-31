@@ -86,6 +86,15 @@ impl<'a> Source<'a> {
         &line[..end]
     }
 
+    /// One more level of indentation, in the kind of whitespace the file uses.
+    fn indentation_unit(indentation: &str) -> &'static str {
+        if indentation.starts_with(' ') {
+            "    "
+        } else {
+            "\t"
+        }
+    }
+
     fn is_first_on_line(&self, index: usize) -> bool {
         index == 0 || self.tokens[index - 1].line != self.tokens[index].line
     }
@@ -232,10 +241,10 @@ pub fn add_dependency(
                 source.indentation(statement.first).to_string(),
             )
         }
-        None => (
-            source.tokens[constructor.open].end,
-            format!("{}\t", source.indentation(constructor.close)),
-        ),
+        None => (source.tokens[constructor.open].end, {
+            let outer = source.indentation(constructor.close);
+            format!("{outer}{}", Source::indentation_unit(outer))
+        }),
     };
     let statement = format!("{list}.Add(\"{module}\");");
     let added = if dependency == Dependency::EditorOnly {
@@ -243,7 +252,7 @@ pub fn add_dependency(
             String::new(),
             format!("if ({}.bBuildEditor)", constructor.target),
             "{".into(),
-            format!("\t{statement}"),
+            format!("{}{statement}", Source::indentation_unit(&indentation)),
             "}".into(),
         ]
         .map(|line| {
@@ -292,7 +301,10 @@ fn add_to_list(source: &Source, statement: &Statement, module: &str) -> Option<S
             let indentation = source.indentation(close);
             source.replace(
                 start..start,
-                &format!("{line_ending}{indentation}\t\"{module}\""),
+                &format!(
+                    "{line_ending}{indentation}{}\"{module}\"",
+                    Source::indentation_unit(indentation)
+                ),
             )
         });
     }
@@ -503,6 +515,14 @@ mod tests {
             "\t\tPublicDependencyModuleNames.AddRange(new string[] { \"Core\" });\n\n\t\tif (Target.bBuildEditor)\n\t\t{\n\t\t\tPrivateDependencyModuleNames.Add(\"UMG\");\n\t\t}\n",
         );
         assert_eq!(add_dependency("class X {}", "Game", "UMG", Public), None);
+    }
+
+    #[test]
+    fn keeps_indenting_with_spaces() {
+        let text = rules("\t\tPublicDependencyModuleNames.Add(\"Core\");\n").replace('\t', "    ");
+        let added = add_dependency(&text, "Game", "UMG", Dependency::EditorOnly).unwrap();
+        assert!(added.contains("\n            PrivateDependencyModuleNames.Add(\"UMG\");\n"));
+        assert!(!added.contains('\t'));
     }
 
     #[test]
