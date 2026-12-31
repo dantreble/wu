@@ -177,6 +177,9 @@ The first search reads every asset, and the C++ results wait for it. Also:
 - For engine classes, child Blueprints are found only through classes your
   project declares.
 
+**Generated code**: Find All References leaves out the `*.gen.cpp` and
+`*.generated.h` files that Unreal writes to `Intermediate`.
+
 **Settings** (merged into `.wu/settings.json`, your own keys win):
 `Binaries`, `Intermediate`, `DerivedDataCache` and `Saved` are hidden;
 `.uproject`/`.uplugin` are JSON with schemas; C++ uses tabs, width 4, per the

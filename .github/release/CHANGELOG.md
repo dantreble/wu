@@ -6,6 +6,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 - Fix Cmd+Delete not discarding a file diff in the git panel.
 - Reduce redraws in the agent chat.
+- Leave Unreal's generated `.gen.cpp` and `.generated.h` files out of Find All References.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
 
 ## 1.7.0 - 2026-12-06

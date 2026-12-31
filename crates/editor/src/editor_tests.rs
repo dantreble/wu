@@ -46484,6 +46484,70 @@ async fn test_blueprint_usages_open_in_unreal(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_references_leave_out_unreal_generated_code(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            references_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn ˇopen() {}\n");
+
+    let dir = EditorLspTestContext::root_path().join("dir");
+    let generated = dir.join("Intermediate").join("UHT");
+    let paths = [
+        dir.join("Door.cpp"),
+        dir.join("Door.gen.cpp"),
+        generated.join("Door.gen.cpp"),
+        generated.join("Door.generated.h"),
+    ];
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.create_dir(&generated).await.unwrap();
+    for path in &paths {
+        fs.as_fake().insert_file(path, b"open();".to_vec()).await;
+    }
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| {
+            let locations = paths
+                .iter()
+                .map(|path| lsp::Location {
+                    uri: lsp::Uri::from_file_path(path).unwrap(),
+                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 4)),
+                })
+                .collect();
+            async move { Ok(Some(locations)) }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.find_all_references(&FindAllReferences::default(), window, cx)
+    })
+    .expect("should request references")
+    .await
+    .expect("references request should succeed");
+    cx.run_until_parked();
+
+    let mut listed = cx.update_workspace(|workspace, _, cx| {
+        let results = workspace
+            .items_of_type::<Editor>(cx)
+            .find(|editor| !editor.read(cx).buffer().read(cx).is_singleton())
+            .expect("references should open in a multibuffer");
+        let buffers = results.read(cx).buffer().read(cx).all_buffers();
+        buffers
+            .into_iter()
+            .filter_map(|buffer| {
+                let path = buffer.read(cx).file()?.path().clone();
+                Some(path.as_unix_str().to_string())
+            })
+            .collect::<Vec<_>>()
+    });
+    listed.sort();
+    // Outside Intermediate, the name alone doesn't make a file generated.
+    assert_eq!(listed, ["dir/Door.cpp", "dir/Door.gen.cpp"]);
+}
+
+#[gpui::test]
 async fn test_lsp_show_document(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;

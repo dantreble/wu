@@ -2261,6 +2261,14 @@ fn edit_prediction_definitions_from_proto(
         .collect()
 }
 
+/// Unreal Header Tool writes these files from the headers, so every reflected
+/// symbol has references in them that nobody can edit.
+fn is_unreal_generated_code(uri: &lsp::Uri) -> bool {
+    let path = uri.as_str();
+    path.contains("/Intermediate/")
+        && (path.ends_with(".gen.cpp") || path.ends_with(".generated.h"))
+}
+
 #[async_trait(?Send)]
 impl LspCommand for GetReferences {
     type Response = Vec<Location>;
@@ -2314,6 +2322,9 @@ impl LspCommand for GetReferences {
 
         if let Some(locations) = locations {
             for lsp_location in locations {
+                if is_unreal_generated_code(&lsp_location.uri) {
+                    continue;
+                }
                 let target_buffer_handle = lsp_store
                     .update(&mut cx, |lsp_store, cx| {
                         lsp_store.open_local_buffer_via_lsp(
