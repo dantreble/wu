@@ -116,7 +116,7 @@ impl Index {
     pub fn contains(&self, path: &str) -> bool {
         self.folders.iter().any(|folder| {
             let folder = normalize(folder);
-            path_is_under(path, &folder)
+            is_under(path, &folder)
                 && path
                     .get(folder.len()..)
                     .and_then(|path| path.rsplit_once('/'))
@@ -245,6 +245,27 @@ impl Index {
                     .filter(|file| replaced.is_none_or(|replaced| !replaced.contains(file)))
                     .map(|file| segment.path(file).to_string()),
             );
+        }
+        files
+    }
+
+    fn files_ending_with(&self, end: &str) -> Vec<String> {
+        let end = end.as_bytes();
+        let mut files = Vec::new();
+        for (segment, replaced) in self.segments() {
+            for file in 0..segment.file_count() {
+                let path = segment.path(file);
+                let is_match = path.len().checked_sub(end.len()).is_some_and(|start| {
+                    let bytes = path.as_bytes();
+                    bytes[start..].eq_ignore_ascii_case(end)
+                        && start
+                            .checked_sub(1)
+                            .is_some_and(|slash| bytes[slash] == b'/')
+                });
+                if is_match && replaced.is_none_or(|replaced| !replaced.contains(&file)) {
+                    files.push(path.to_string());
+                }
+            }
         }
         files
     }
@@ -695,7 +716,7 @@ pub fn file_key(path: &str) -> String {
     }
 }
 
-fn path_is_under(path: &str, folder: &str) -> bool {
+pub fn is_under(path: &str, folder: &str) -> bool {
     let folder = folder.trim_end_matches('/');
     path.len() > folder.len()
         && path.as_bytes()[folder.len()] == b'/'
@@ -731,6 +752,14 @@ impl CodeIndex {
         self.indexes
             .iter()
             .flat_map(|index| index.symbols_named(name))
+            .collect()
+    }
+
+    /// Files whose path ends with `/end`, in any case.
+    pub fn files_ending_with(&self, end: &str) -> Vec<String> {
+        self.indexes
+            .iter()
+            .flat_map(|index| index.files_ending_with(end))
             .collect()
     }
 

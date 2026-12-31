@@ -7,9 +7,12 @@
 use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
 use crate::index_command;
+use crate::index_scope::TargetExport;
 use crate::lsp::{offset_at, read_body, write_body};
-use crate::missing_includes::{self, SHORTEST_COMPLETION};
+use crate::missing_includes::{self, ADD_MODULE_COMMAND, SHORTEST_COMPLETION};
+use crate::missing_modules;
 use crate::modules::Modules;
+use crate::setup::{DATABASE_DIR, DATABASE_FILE, MODULES_FILE, SCOPE_FILE};
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -17,9 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 /// How long clangd may take to improve on an answer the index already has. It
@@ -30,6 +33,8 @@ const CLANGD_PATIENCE: Duration = Duration::from_millis(400);
 const DEFINITION_PATIENCE: Duration = Duration::from_secs(5);
 /// Words whose definition has another name.
 const NAMED_ELSEWHERE: &[&str] = &["auto", "decltype", "final", "operator", "override", "this"];
+/// How long wu may take to apply an edit.
+const CLIENT_PATIENCE: Duration = Duration::from_secs(10);
 const INDEX_POLL: Duration = Duration::from_millis(10);
 const SYMBOL_LIMIT: usize = 200;
 const WATCH_REGISTRATION: &str = "wu-unreal/watch";
@@ -93,6 +98,24 @@ struct Proxy {
     /// Requests whose answer from clangd goes to a thread here first.
     waiting: Mutex<HashMap<String, mpsc::Sender<Value>>>,
     modules: Mutex<Modules>,
+    /// Answers from wu to requests made here.
+    client_answers: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    initialize_id: Mutex<Option<Value>>,
+    /// The project's module graph, and when its file was written.
+    graph: Mutex<Option<(SystemTime, Arc<TargetExport>)>>,
+    project_dir: PathBuf,
+    engine: Option<PathBuf>,
+    refresh: Mutex<Refresh>,
+}
+
+/// Whether the compile database is being generated.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Refresh {
+    #[default]
+    Idle,
+    Running,
+    /// The project changed again meanwhile.
+    Outdated,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -122,6 +145,12 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         clangd: Mutex::new(clangd_input),
         waiting: Mutex::default(),
         modules: Mutex::default(),
+        client_answers: Mutex::default(),
+        initialize_id: Mutex::default(),
+        graph: Mutex::default(),
+        project_dir: std::env::current_dir()?,
+        engine: args.engine.clone(),
+        refresh: Mutex::default(),
     });
 
     std::thread::spawn({
@@ -167,6 +196,16 @@ impl Proxy {
     }
 
     fn from_clangd(&self, body: Vec<u8>) -> Result<()> {
+        if lock(&self.initialize_id).is_some() {
+            let mut message: Value = serde_json::from_slice(&body)?;
+            if message.get("method").is_none()
+                && message.get("id") == lock(&self.initialize_id).as_ref()
+            {
+                *lock(&self.initialize_id) = None;
+                advertise_command(&mut message);
+                return self.send_to_client(&message);
+            }
+        }
         if !lock(&self.waiting).is_empty() {
             let envelope: Envelope = serde_json::from_slice(&body)?;
             if envelope.method.is_none()
@@ -193,13 +232,44 @@ impl Proxy {
                 envelope.id.as_ref().and_then(Value::as_str),
                 Some(WATCH_REGISTRATION | PROGRESS_REQUEST)
             );
-            return if is_ours {
+            let answered = envelope
+                .id
+                .as_ref()
+                .and_then(|id| lock(&self.client_answers).remove(&id.to_string()));
+            return if let Some(sender) = answered {
+                sender.send(serde_json::from_slice(&body)?).ok();
+                Ok(())
+            } else if is_ours {
                 Ok(())
             } else {
                 self.send_to_clangd(&body)
             };
         };
         match method.as_str() {
+            "initialize" => {
+                *lock(&self.initialize_id) = envelope.id;
+                self.send_to_clangd(&body)
+            }
+            "workspace/executeCommand" => {
+                let message: Value = serde_json::from_slice(&body)?;
+                if message.pointer("/params/command").and_then(Value::as_str)
+                    != Some(ADD_MODULE_COMMAND)
+                {
+                    return self.send_to_clangd(&body);
+                }
+                let id = envelope.id.context("a request without an id")?;
+                let proxy = self.clone();
+                std::thread::spawn(move || {
+                    let argument = message.pointer("/params/arguments/0");
+                    if let Err(error) = proxy.add_module(argument.unwrap_or(&Value::Null)) {
+                        proxy.show_error(&format!("Could not add the module: {error:#}"));
+                    }
+                    if let Err(error) = proxy.respond(&id, json!({ "result": null })) {
+                        eprintln!("wu-unreal: answering {ADD_MODULE_COMMAND}: {error:#}");
+                    }
+                });
+                Ok(())
+            }
             "initialized" => {
                 self.send_to_clangd(&body)?;
                 self.watch_files()?;
@@ -672,13 +742,222 @@ impl Proxy {
         let candidates = self.with_index(|index| {
             missing_includes::candidates(index, &mut modules, &document, diagnostics)
         })?;
+        let graph = self.module_graph();
+        let fixes =
+            missing_includes::quick_fixes(&document, uri, &candidates, diagnostics, |candidate| {
+                missing_modules::plan(
+                    &mut modules,
+                    graph.as_deref(),
+                    &self.project_dir,
+                    &document.path,
+                    &candidate.header,
+                )
+                .map(|plan| plan.description)
+            });
         *lock(&self.modules) = modules;
-        Some(missing_includes::quick_fixes(
-            &document,
-            uri,
-            &candidates,
-            diagnostics,
-        ))
+        Some(fixes)
+    }
+
+    /// UnrealBuildTool's module graph, from the last time the project was set up.
+    fn module_graph(&self) -> Option<Arc<TargetExport>> {
+        let path = self.project_dir.join(DATABASE_DIR).join(MODULES_FILE);
+        let written = path.metadata().and_then(|metadata| metadata.modified());
+        let mut graph = lock(&self.graph);
+        let Ok(written) = written else {
+            *graph = None;
+            return None;
+        };
+        if graph.as_ref().is_none_or(|(known, _)| *known != written) {
+            *graph = match TargetExport::load(&path) {
+                Ok(export) => Some((written, Arc::new(export))),
+                Err(error) => {
+                    eprintln!("wu-unreal: {error:#}");
+                    None
+                }
+            };
+        }
+        graph.as_ref().map(|(_, export)| export.clone())
+    }
+
+    /// Runs a quick fix that changes the project's files. They are written to
+    /// disk rather than edited in wu, because the build reads them from there
+    /// and wu does not say what an unsaved `Build.cs` holds.
+    fn add_module(self: &Arc<Self>, argument: &Value) -> Result<()> {
+        let uri = argument
+            .get("uri")
+            .and_then(Value::as_str)
+            .context("no file")?;
+        let header = argument
+            .get("header")
+            .and_then(Value::as_str)
+            .context("no header")?;
+        let path = path_of(uri).context("not a file")?;
+        let text = lock(&self.documents)
+            .get(&path)
+            .cloned()
+            .context("the file is closed")?;
+        let document = Document::new(path.into(), text.as_bytes().to_vec());
+        let mut modules = Modules::default();
+        let candidate = missing_includes::header_candidate(&mut modules, &document, header)
+            .context("the header cannot be included")?;
+        let plan = missing_modules::plan(
+            &mut modules,
+            self.module_graph().as_deref(),
+            &self.project_dir,
+            &document.path,
+            header,
+        );
+        if let Some(plan) = &plan {
+            plan.apply()?;
+        }
+        if let Some(edit) = missing_includes::include_edit(&document, &candidate.include) {
+            let answer = self.ask_client(
+                "workspace/applyEdit",
+                json!({ "edit": { "changes": { uri: [edit] } } }),
+            )?;
+            anyhow::ensure!(
+                answer.pointer("/result/applied") == Some(&json!(true)),
+                "wu did not apply the include"
+            );
+        }
+        if plan.is_some() {
+            self.start_refresh();
+        }
+        Ok(())
+    }
+
+    fn ask_client(&self, method: &str, params: Value) -> Result<Value> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = json!(format!(
+            "wu-unreal/{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (sender, receiver) = mpsc::channel();
+        lock(&self.client_answers).insert(id.to_string(), sender);
+        self.send_to_client(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        let answer = receiver.recv_timeout(CLIENT_PATIENCE);
+        lock(&self.client_answers).remove(&id.to_string());
+        answer.with_context(|| format!("wu did not answer {method}"))
+    }
+
+    fn show_error(&self, message: &str) {
+        eprintln!("wu-unreal: {message}");
+        let shown = self.send_to_client(&json!({
+            "jsonrpc": "2.0",
+            "method": "window/showMessage",
+            "params": { "type": 1, "message": message },
+        }));
+        if let Err(error) = shown {
+            eprintln!("wu-unreal: showing an error: {error:#}");
+        }
+    }
+
+    /// Generates the compile database again, so that clangd finds the headers
+    /// of an added module.
+    fn start_refresh(self: &Arc<Self>) {
+        // Nothing to refresh in a project that was never set up.
+        if !self.project_dir.join(DATABASE_FILE).exists() {
+            return;
+        }
+        let previous = {
+            let mut refresh = lock(&self.refresh);
+            let next = match *refresh {
+                Refresh::Idle => Refresh::Running,
+                Refresh::Running | Refresh::Outdated => Refresh::Outdated,
+            };
+            std::mem::replace(&mut *refresh, next)
+        };
+        if previous != Refresh::Idle {
+            return;
+        }
+        let proxy = self.clone();
+        std::thread::spawn(move || {
+            let token = "wu-unreal/refresh";
+            let report = |value: Value| {
+                proxy
+                    .send_to_client(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "$/progress",
+                        "params": { "token": token, "value": value },
+                    }))
+                    .ok();
+            };
+            proxy
+                .ask_client("window/workDoneProgress/create", json!({ "token": token }))
+                .ok();
+            report(json!({ "kind": "begin", "title": "Refreshing the Unreal project" }));
+            loop {
+                let result = proxy.refresh_project();
+                let is_done = {
+                    let mut refresh = lock(&proxy.refresh);
+                    let is_done = *refresh != Refresh::Outdated;
+                    *refresh = if is_done {
+                        Refresh::Idle
+                    } else {
+                        Refresh::Running
+                    };
+                    is_done
+                };
+                if is_done {
+                    if let Err(error) = result {
+                        proxy.show_error(&format!("Could not refresh the project: {error:#}"));
+                    }
+                    break;
+                }
+            }
+            report(json!({ "kind": "end" }));
+        });
+    }
+
+    fn refresh_project(&self) -> Result<()> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("setup").arg(&self.project_dir).arg("--quiet");
+        if let Some(engine) = &self.engine {
+            command.arg("--engine").arg(engine);
+        }
+        // The first line names the scope the project was set up with.
+        let scope = std::fs::read_to_string(self.project_dir.join(DATABASE_DIR).join(SCOPE_FILE))
+            .unwrap_or_default();
+        if let Some(scope) = scope.lines().next().filter(|scope| !scope.is_empty()) {
+            command.arg("--index").arg(scope);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = command.stdin(Stdio::null()).output()?;
+        if !output.status.success() {
+            let errors = String::from_utf8_lossy(&output.stderr);
+            let reason = errors.lines().rfind(|line| !line.trim().is_empty());
+            anyhow::bail!(
+                "{}",
+                reason
+                    .unwrap_or("wu-unreal setup failed")
+                    .trim_start_matches("wu-unreal: ")
+            );
+        }
+        // clangd compiles the open files again, with their new commands, when
+        // any of them is saved.
+        let open: Option<String> = lock(&self.documents).keys().next().cloned();
+        if let Some(uri) = open.and_then(|path| Url::from_file_path(path).ok()) {
+            self.send_to_clangd(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/didSave",
+                    "params": { "textDocument": { "uri": uri.as_str() } },
+                })
+                .to_string()
+                .as_bytes(),
+            )?;
+        }
+        Ok(())
     }
 
     /// Whether clangd's answer is the thing asked about. When it cannot find a
@@ -763,6 +1042,22 @@ fn replace_with_body(
             .is_some_and(|token| token.line == body.symbol.line);
     if !is_here {
         *location = self::location(&body);
+    }
+}
+
+/// Adds this program's command to the ones clangd says it runs.
+fn advertise_command(initialize_answer: &mut Value) {
+    let Some(capabilities) = initialize_answer
+        .pointer_mut("/result/capabilities")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let provider = capabilities
+        .entry("executeCommandProvider")
+        .or_insert_with(|| json!({ "commands": [] }));
+    if let Some(commands) = provider.get_mut("commands").and_then(Value::as_array_mut) {
+        commands.push(json!(ADD_MODULE_COMMAND));
     }
 }
 

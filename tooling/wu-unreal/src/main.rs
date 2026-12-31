@@ -1,5 +1,6 @@
 //! `wu-unreal`: open Unreal Engine projects in Wu.
 
+mod build_rules;
 mod clangd_proxy;
 mod code_index;
 mod engine;
@@ -10,6 +11,7 @@ mod index_scope;
 mod integration;
 mod lsp;
 mod missing_includes;
+mod missing_modules;
 mod modules;
 mod project;
 mod setup;

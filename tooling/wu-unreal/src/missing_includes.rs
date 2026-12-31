@@ -15,6 +15,8 @@ pub const SHORTEST_COMPLETION: usize = 3;
 const COMPLETION_LIMIT: usize = 50;
 const FIX_LIMIT: usize = 5;
 
+pub const ADD_MODULE_COMMAND: &str = "wu-unreal.addModule";
+
 /// Parts of clangd's codes for errors that a missing include can cause.
 const MISSING_CODES: &[&str] = &[
     "unknown_typename",
@@ -155,6 +157,12 @@ impl Includes {
         };
         json!({ "range": { "start": position, "end": position }, "newText": text })
     }
+}
+
+/// The edit that includes `include`, unless `document` already does.
+pub fn include_edit(document: &Document, include: &str) -> Option<Value> {
+    let includes = Includes::of(document);
+    (!includes.contains(include)).then(|| includes.insertion(document, include))
 }
 
 fn included_path(source: &[u8], token: &Token) -> Option<String> {
@@ -314,18 +322,57 @@ fn declares_type(found: &Found) -> bool {
     symbol.kind == SymbolKind::Alias || symbol.kind.is_type() && symbol.flags & DEFINITION != 0
 }
 
-/// How `document` would include the header `found` is in.
-pub fn candidate(modules: &mut Modules, document: &Document, found: &Found) -> Option<Candidate> {
-    if !is_header(&found.path) || file_key(&found.path) == file_key(&document.path) {
+fn candidate(modules: &mut Modules, document: &Document, found: &Found) -> Option<Candidate> {
+    header_candidate(modules, document, &found.path)
+}
+
+/// How `document` would include `header`.
+pub fn header_candidate(
+    modules: &mut Modules,
+    document: &Document,
+    header: &str,
+) -> Option<Candidate> {
+    if !is_header(header) || file_key(header) == file_key(&document.path) {
         return None;
     }
-    let owner = modules.containing(&found.path)?;
+    let owner = modules.containing(header)?;
     let is_own = modules.containing(&document.path).as_ref() == Some(&owner);
-    let include = owner.include_path(&found.path, is_own)?;
+    let include = owner.include_path(header, is_own)?;
     Some(Candidate {
-        header: found.path.to_string(),
+        header: header.to_string(),
         include: include.to_string(),
     })
+}
+
+/// The headers that `#include` lines name but clangd cannot find, usually
+/// because the project does not depend on their module.
+fn unresolved_includes(
+    index: &CodeIndex,
+    modules: &mut Modules,
+    document: &Document,
+    diagnostics: &[Value],
+) -> Vec<Candidate> {
+    let mut candidates = Vec::new();
+    for diagnostic in diagnostics {
+        let include = diagnostic
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|code| code.contains("file_not_found"))
+            .and_then(|_| diagnostic.get("message")?.as_str()?.split('\'').nth(1));
+        let Some(include) = include else {
+            continue;
+        };
+        let include = include.replace('\\', "/");
+        let headers = index.files_ending_with(&include);
+        candidates.extend(
+            headers
+                .iter()
+                .filter_map(|header| header_candidate(modules, document, header))
+                .filter(|candidate| candidate.include.eq_ignore_ascii_case(&include))
+                .take(FIX_LIMIT),
+        );
+    }
+    candidates
 }
 
 /// The headers that would fix the errors in a code action request, best first.
@@ -335,7 +382,7 @@ pub fn candidates(
     document: &Document,
     diagnostics: &[Value],
 ) -> Vec<Candidate> {
-    let mut candidates = Vec::new();
+    let mut candidates = unresolved_includes(index, modules, document, diagnostics);
     for name in missing_names(document, diagnostics) {
         let mut found = index.symbols_named(&name.name);
         found.retain(|found| name.is(found));
@@ -364,27 +411,53 @@ pub fn candidates(
     candidates
 }
 
-/// Quick fixes that add each candidate's include.
+/// Quick fixes that make each candidate's header available. `plan` says what
+/// has to change in the project's files first; those fixes run as a command,
+/// so that the files are saved and the project can be refreshed.
 pub fn quick_fixes(
     document: &Document,
     uri: &str,
     candidates: &[Candidate],
     diagnostics: &[Value],
+    mut plan: impl FnMut(&Candidate) -> Option<String>,
 ) -> Vec<Value> {
     let includes = Includes::of(document);
-    candidates
-        .iter()
-        .filter(|candidate| !includes.contains(&candidate.include))
-        .map(|candidate| {
-            let edit = includes.insertion(document, &candidate.include);
-            json!({
-                "title": format!("Include \"{}\"", candidate.include),
-                "kind": "quickfix",
-                "diagnostics": diagnostics,
-                "edit": { "changes": { uri: [edit] } },
-            })
-        })
-        .collect()
+    let mut ready = Vec::new();
+    let mut planned = Vec::new();
+    for candidate in candidates {
+        let include = (!includes.contains(&candidate.include))
+            .then(|| format!("Include \"{}\"", candidate.include));
+        match (include, plan(candidate)) {
+            (None, None) => {}
+            (Some(title), None) => {
+                let edit = includes.insertion(document, &candidate.include);
+                ready.push(json!({
+                    "title": title,
+                    "kind": "quickfix",
+                    "diagnostics": diagnostics,
+                    "edit": { "changes": { uri: [edit] } },
+                }));
+            }
+            (include, Some(description)) => {
+                let title = match include {
+                    Some(include) => format!("{include} and {description}"),
+                    None => description.replacen("add", "Add", 1),
+                };
+                planned.push(json!({
+                    "title": title,
+                    "kind": "quickfix",
+                    "diagnostics": diagnostics,
+                    "command": {
+                        "title": title,
+                        "command": ADD_MODULE_COMMAND,
+                        "arguments": [{ "uri": uri, "header": candidate.header }],
+                    },
+                }));
+            }
+        }
+    }
+    ready.append(&mut planned);
+    ready
 }
 
 /// Adds quick fixes to clangd's answer, leaving out includes it offers itself.
@@ -691,10 +764,16 @@ mod tests {
                 "message": format!("Unknown type name '{name}'"),
             })];
             let candidates = candidates(&index, &mut Modules::default(), &document, &diagnostics);
-            quick_fixes(&document, "file:///Game.cpp", &candidates, &diagnostics)
-                .iter()
-                .map(|fix| fix["title"].as_str().unwrap().to_string())
-                .collect::<Vec<_>>()
+            quick_fixes(
+                &document,
+                "file:///Game.cpp",
+                &candidates,
+                &diagnostics,
+                |_| None,
+            )
+            .iter()
+            .map(|fix| fix["title"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
         };
         assert_eq!(
             includes("", "UUserWidget"),
@@ -708,6 +787,38 @@ mod tests {
         ] {
             assert!(includes(text, name).is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn offers_the_module_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = fixture(directory.path());
+        let path = normalize(&directory.path().join("Source/Game/Private/Game.cpp"));
+        let titles = |text: &str, code: &str, message: &str| {
+            let document = Document::new(path.as_str().into(), text.into());
+            let diagnostics = [json!({ "code": code, "message": message })];
+            let candidates = candidates(&index, &mut Modules::default(), &document, &diagnostics);
+            let plan = |_: &Candidate| Some("add module UMG to Game.Build.cs".to_string());
+            quick_fixes(&document, "", &candidates, &diagnostics, plan)
+                .iter()
+                .map(|fix| fix["command"]["title"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles("", "unknown_typename", "Unknown type name 'UUserWidget'"),
+            ["Include \"Blueprint/UserWidget.h\" and add module UMG to Game.Build.cs"]
+        );
+        let text = "#include \"Blueprint/UserWidget.h\"\n";
+        assert_eq!(
+            titles(
+                text,
+                "pp_file_not_found",
+                "'Blueprint/UserWidget.h' file not found"
+            ),
+            ["Add module UMG to Game.Build.cs"]
+        );
+        let not_found = "'UserWidget.h' file not found";
+        assert!(titles(text, "pp_file_not_found", not_found).is_empty());
     }
 
     #[test]
