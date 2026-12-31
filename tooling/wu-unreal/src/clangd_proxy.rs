@@ -72,6 +72,9 @@ struct Proxy {
     index: RwLock<Option<CodeIndex>>,
     /// Set once the index has something to answer with, or failed to load.
     is_index_ready: AtomicBool,
+    /// Set once part of the index, usually the project's, can be searched while
+    /// the engine is still being read.
+    is_index_searchable: AtomicBool,
     documents: Mutex<HashMap<String, Arc<String>>>,
     /// Files whose contents the index has not seen.
     changed: Mutex<HashSet<String>>,
@@ -101,6 +104,7 @@ pub fn run(args: ClangdArgs) -> Result<()> {
     let proxy = Arc::new(Proxy {
         index: RwLock::new(None),
         is_index_ready: AtomicBool::new(false),
+        is_index_searchable: AtomicBool::new(false),
         documents: Mutex::default(),
         changed: Mutex::default(),
         client: Mutex::new(BufWriter::new(std::io::stdout())),
@@ -306,7 +310,13 @@ impl Proxy {
                     .as_mut()
                     .and_then(|index| index.indexes.get_mut(position))
                 {
-                    Some(index) => index.finish_refresh(refreshed),
+                    Some(index) => {
+                        let finished = index.finish_refresh(refreshed);
+                        if index.statistics().files > 0 {
+                            self.is_index_searchable.store(true, Ordering::Release);
+                        }
+                        finished
+                    }
                     None => Ok(()),
                 }
             });
@@ -388,9 +398,11 @@ impl Proxy {
     /// Waits until the index can answer, which clangd can take many seconds to
     /// do for a file that was just opened. Returns clangd's answer if it came
     /// first.
-    fn wait_for_index(&self, clangd: &mpsc::Receiver<Value>, stop_early: bool) -> Option<Value> {
+    fn wait_for_index(&self, clangd: &mpsc::Receiver<Value>, method: &str) -> Option<Value> {
         let mut answer = None;
-        while !self.is_index_ready.load(Ordering::Acquire) {
+        while !(self.is_index_ready.load(Ordering::Acquire)
+            || method == "workspace/symbol" && self.is_index_searchable.load(Ordering::Acquire))
+        {
             if answer.is_some() {
                 std::thread::sleep(INDEX_POLL);
                 continue;
@@ -404,7 +416,8 @@ impl Proxy {
                 .as_ref()
                 .and_then(|answer| answer.get("result")?.as_array())
                 .is_some_and(|locations| !locations.is_empty());
-            if stop_early && has_locations {
+            // Other answers from clangd only cover the open files.
+            if method == "textDocument/definition" && has_locations {
                 break;
             }
         }
@@ -419,13 +432,13 @@ impl Proxy {
         clangd: &mpsc::Receiver<Value>,
     ) -> Option<Value> {
         let position = self.position(params);
-        // Other answers from clangd only cover the open files.
-        let is_definition = method == "textDocument/definition";
-        let early = self.wait_for_index(clangd, is_definition);
+        let early = self.wait_for_index(clangd, method);
         let (sender, answered) = mpsc::channel();
         let clangd = match early {
             Some(answer) => {
-                if is_definition && !self.is_index_ready.load(Ordering::Acquire) {
+                if method == "textDocument/definition"
+                    && !self.is_index_ready.load(Ordering::Acquire)
+                {
                     return Some(answer);
                 }
                 sender.send(answer).ok();
