@@ -23,6 +23,11 @@ use url::Url;
 /// How long clangd may take to improve on an answer the index already has. It
 /// can need a minute to compile a file that was just opened.
 const CLANGD_PATIENCE: Duration = Duration::from_millis(400);
+/// How long to wait for the index when clangd's answer looks like a guess. The
+/// first index of an engine takes minutes, and a jump that late is unwelcome.
+const DEFINITION_PATIENCE: Duration = Duration::from_secs(5);
+/// Words whose definition has another name.
+const NAMED_ELSEWHERE: &[&str] = &["auto", "decltype", "final", "operator", "override", "this"];
 const INDEX_POLL: Duration = Duration::from_millis(10);
 const SYMBOL_LIMIT: usize = 200;
 const WATCH_REGISTRATION: &str = "wu-unreal/watch";
@@ -409,12 +414,21 @@ impl Proxy {
     /// Waits until the index can answer, which clangd can take many seconds to
     /// do for a file that was just opened. Returns clangd's answer if it came
     /// first.
-    fn wait_for_index(&self, clangd: &mpsc::Receiver<Value>, method: &str) -> Option<Value> {
+    fn wait_for_index(
+        &self,
+        clangd: &mpsc::Receiver<Value>,
+        method: &str,
+        name: Option<&str>,
+    ) -> Option<Value> {
         let mut answer = None;
+        let mut deadline = None;
         while !(self.is_index_ready.load(Ordering::Acquire)
             || method == "workspace/symbol" && self.is_index_searchable.load(Ordering::Acquire))
         {
             if answer.is_some() {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Some(json!({ "result": null }));
+                }
                 std::thread::sleep(INDEX_POLL);
                 continue;
             }
@@ -423,13 +437,20 @@ impl Proxy {
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            let has_locations = answer
-                .as_ref()
-                .and_then(|answer| answer.get("result")?.as_array())
-                .is_some_and(|locations| !locations.is_empty());
             // Other answers from clangd only cover the open files.
-            if method == "textDocument/definition" && has_locations {
-                break;
+            if method == "textDocument/definition"
+                && let Some(answer) = &answer
+            {
+                let locations = answer.get("result").and_then(Value::as_array);
+                let is_trusted = locations.into_iter().flatten().any(|location| {
+                    name.is_none_or(|name| {
+                        NAMED_ELSEWHERE.contains(&name) || self.confirms(location, name, &[])
+                    })
+                });
+                if is_trusted {
+                    break;
+                }
+                deadline = Some(Instant::now() + DEFINITION_PATIENCE);
             }
         }
         answer
@@ -442,8 +463,15 @@ impl Proxy {
         id: &Value,
         clangd: &mpsc::Receiver<Value>,
     ) -> Option<Value> {
-        let position = self.position(params);
-        let early = self.wait_for_index(clangd, method);
+        let place = self.position(params).and_then(|(path, text, offset)| {
+            let document = Document::new(path.into(), text.as_bytes().to_vec());
+            let token = document.token_at(offset)?;
+            Some((document, token))
+        });
+        let name = place
+            .as_ref()
+            .map(|(document, token)| document.name(*token));
+        let early = self.wait_for_index(clangd, method, name);
         let (sender, answered) = mpsc::channel();
         let clangd = match early {
             Some(answer) => {
@@ -472,11 +500,7 @@ impl Proxy {
             );
         }
 
-        let Some((path, text, offset)) = position else {
-            return clangd.recv().ok();
-        };
-        let document = Document::new(path.into(), text.as_bytes().to_vec());
-        let Some(token) = document.token_at(offset) else {
+        let Some((document, token)) = place else {
             return clangd.recv().ok();
         };
         match method {
