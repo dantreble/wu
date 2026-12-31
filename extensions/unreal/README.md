@@ -155,6 +155,19 @@ builds, then launches the editor under CodeLLDB. On Windows it also:
 Source paths are mapped so that breakpoints match: recent engines record files
 under `Z:\UEVFS` instead of their real folder.
 
+**Property redirects**: after you rename a `UPROPERTY`, Wu offers to add a
+redirect from its old name, so that assets and Blueprints saved before the rename
+keep their values. **Add Redirect** opens the change unsaved, like the rename:
+save it, and restart the Unreal Editor to load it.
+
+- It goes under `[CoreRedirects]` in the project's `Config/DefaultEngine.ini`, or in
+  a project plugin's `Config/Default<Plugin>.ini`.
+- Unreal does not follow one redirect to the next. If `A` already redirects to the
+  old name, that redirect is changed to lead to the new one.
+- A redirect away from the new name is removed, because Unreal would apply it to
+  the renamed property too.
+- Renaming classes, structs, enums and functions does not offer a redirect.
+
 **Blueprint usages**: Find All References on a `UCLASS`, `USTRUCT`, `UENUM`,
 `UFUNCTION` or `UPROPERTY` also lists the Blueprints that use it: child classes,
 calls, events, property reads and writes, event dispatchers and changed

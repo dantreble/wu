@@ -8058,6 +8058,14 @@ impl Editor {
 
         Some(cx.spawn_in(window, async move |editor, cx| {
             let project_transaction = rename.await?;
+            let redirect_offer = lsp_ext::offer_property_redirect(
+                editor.clone(),
+                workspace.clone(),
+                &old_name,
+                &new_name,
+                &project_transaction,
+                cx,
+            );
             Self::open_project_transaction(
                 &editor,
                 workspace,
@@ -8075,6 +8083,8 @@ impl Editor {
             editor.update(cx, |editor, cx| {
                 editor.refresh_document_highlights(cx);
             })?;
+            // The rename is done, whatever becomes of the redirect.
+            redirect_offer.await.log_err();
             Ok(())
         }))
     }

@@ -78,6 +78,7 @@ use workspace::{
     CloseActiveItem, CloseAllItems, CloseOtherItems, MultiWorkspace, NavigationEntry, OpenOptions,
     Pane, SplitDirection, ToolbarItemLocation, Workspace,
     item::{Item, ItemHandle, SaveOptions},
+    notifications::simple_message_notification::MessageNotification,
     register_project_item,
 };
 
@@ -46481,6 +46482,143 @@ async fn test_blueprint_usages_open_in_unreal(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(opened_arguments.try_recv().ok(), Some(expected));
     assert_eq!(editors(&mut cx).len(), 2);
+}
+
+#[gpui::test]
+async fn test_renamed_unreal_property_offers_redirect(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new(
+        Language::new(
+            LanguageConfig {
+                name: "C++".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["h".to_string()],
+                    ..LanguageMatcher::default()
+                }
+                .into(),
+                ..LanguageConfig::default()
+            },
+            None,
+        ),
+        lsp::ServerCapabilities {
+            rename_provider: Some(lsp::OneOf::Left(true)),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![
+                    "unreal.findPropertyRedirect".to_string(),
+                    "unreal.addPropertyRedirect".to_string(),
+                ],
+                ..lsp::ExecuteCommandOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    // The file does not exist, and only the first redirect is in the editor by
+    // the time of the second.
+    let config_path = EditorLspTestContext::root_path()
+        .join("dir")
+        .join("DefaultEngine.ini");
+    let (commands, mut received) = mpsc::unbounded();
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let config_path = config_path.clone();
+            move |params, _| {
+                let argument = params.arguments[0].clone();
+                let result = if params.command == "unreal.findPropertyRedirect" {
+                    if argument["newName"] == "Local" {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!({
+                            "oldName": argument["oldName"],
+                            "newName": argument["newName"],
+                            "configPath": config_path,
+                            "classPath": "/Script/Game.Door",
+                        })
+                    }
+                } else {
+                    let text = argument["text"].as_str().unwrap();
+                    let new_name = argument["redirect"]["newName"].as_str().unwrap();
+                    serde_json::json!(format!("{text}to {new_name}\n"))
+                };
+                commands
+                    .unbounded_send((params.command, argument))
+                    .expect("test should be running");
+                async move { Ok(Some(result)) }
+            }
+        });
+
+    async fn rename(cx: &mut EditorLspTestContext, new_name: &'static str) {
+        cx.set_state("\nint Wˇidth;\n");
+        cx.update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
+            .expect("rename should start")
+            .await
+            .expect("rename should be possible");
+        cx.update_editor(|editor, window, cx| {
+            let rename_editor = editor.pending_rename().unwrap().editor.clone();
+            rename_editor.update(cx, |editor, cx| editor.set_text(new_name, window, cx));
+        });
+        cx.set_request_handler::<lsp::request::Rename, _, _>(move |uri, params, _| async move {
+            let edit = lsp::TextEdit {
+                range: lsp::Range::new(lsp::Position::new(1, 4), lsp::Position::new(1, 9)),
+                new_text: params.new_name,
+            };
+            Ok(Some(lsp::WorkspaceEdit::new(
+                std::collections::HashMap::from_iter([(uri, vec![edit])]),
+            )))
+        });
+        cx.update_editor(|editor, window, cx| editor.confirm_rename(&ConfirmRename, window, cx))
+            .expect("rename should be confirmed")
+            .await
+            .expect("rename should succeed");
+        cx.run_until_parked();
+    }
+    let offers = |cx: &mut EditorLspTestContext| {
+        cx.update_workspace(|workspace, _, _| workspace.notification_ids().len())
+    };
+
+    rename(&mut cx, "Local").await;
+    assert_eq!(offers(&mut cx), 0);
+    received.try_recv().expect("the server should be asked");
+
+    for (new_name, config) in [("Size", "to Size\n"), ("Extent", "to Size\nto Extent\n")] {
+        rename(&mut cx, new_name).await;
+        let (command, argument) = received.try_recv().expect("the server should be asked");
+        assert_eq!(command, "unreal.findPropertyRedirect");
+        assert_eq!(argument["oldName"], "Width");
+        assert_eq!(
+            argument["files"],
+            serde_json::json!([{
+                "path": EditorLspTestContext::root_path().join("dir").join("file.h"),
+                "text": format!("\nint {new_name};\n"),
+                "rows": [1],
+            }])
+        );
+        assert_eq!(offers(&mut cx), 1);
+        assert!(received.try_recv().is_err(), "nothing changes unasked");
+
+        cx.update_workspace(|workspace, window, cx| {
+            let offer = workspace.notification_views().remove(0);
+            offer
+                .downcast::<MessageNotification>()
+                .unwrap()
+                .update(cx, |offer, cx| offer.simulate_primary_click(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(offers(&mut cx), 0);
+        received.try_recv().expect("the redirect should be added");
+        let (text, is_dirty) = cx.update_workspace(|workspace, _, cx| {
+            let project = workspace.project().read(cx);
+            let path = project
+                .project_path_for_absolute_path(&config_path, cx)
+                .unwrap();
+            let buffer = project.get_open_buffer(&path, cx).unwrap().read(cx);
+            (buffer.text(), buffer.is_dirty())
+        });
+        assert_eq!(text, config);
+        assert!(is_dirty);
+    }
 }
 
 #[gpui::test]

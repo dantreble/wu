@@ -215,6 +215,23 @@ pub fn symbol_at(text: &str, offset: usize, types: &Types) -> Option<Symbol> {
     })
 }
 
+/// The class or struct, without prefix, that declares the `UPROPERTY` called
+/// `name` on one of the lines.
+pub fn class_of_property(text: &str, name: &str, rows: &[usize]) -> Option<String> {
+    let is_on_row = |offset: usize| {
+        let row = text[..offset].bytes().filter(|byte| *byte == b'\n').count();
+        rows.contains(&row)
+    };
+    let declaration = declarations(text).into_iter().find(|declaration| {
+        declaration.members.iter().any(|member| {
+            member.name == name
+                && &text[member.macro_range.clone()] == "UPROPERTY"
+                && is_on_row(member.name_range.start)
+        })
+    })?;
+    Some(unprefixed(&declaration.name).to_string())
+}
+
 /// The class whose body, or whose member function's body, the token is in.
 fn enclosing_class<'a>(
     tokens: &[Token<'a>],

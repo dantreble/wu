@@ -12,6 +12,7 @@ mod index_scope;
 mod integration;
 mod lsp;
 mod project;
+mod property_redirects;
 mod setup;
 mod specifiers;
 

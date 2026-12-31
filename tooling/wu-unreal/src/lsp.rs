@@ -1,14 +1,16 @@
 //! `wu-unreal lsp`: a small language server that runs next to clangd and adds
 //! what clangd lacks for Unreal: completion and hover docs for the
 //! specifiers inside `UCLASS(...)`, `UPROPERTY(...)`, `UFUNCTION(...)` and
-//! `meta = (...)`, and references from Blueprints.
+//! `meta = (...)`, references from Blueprints, and redirects for renamed
+//! properties.
 
 use crate::cpp_symbols::{self, Types};
 use crate::engine_index;
 use crate::project::Project;
 use crate::specifiers::{self, Macro, Specifier};
-use crate::{blueprint_files, blueprint_results};
-use anyhow::{Context as _, Result, bail};
+use crate::{blueprint_files, blueprint_results, property_redirects};
+use anyhow::{Context as _, Result, anyhow, bail};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -38,7 +40,11 @@ pub fn serve() -> Result<()> {
                     "completionProvider": { "triggerCharacters": ["(", ",", " "] },
                     "hoverProvider": true,
                     "referencesProvider": true,
-                    "executeCommandProvider": { "commands": [blueprint_results::OPEN_COMMAND] },
+                    "executeCommandProvider": { "commands": [
+                        blueprint_results::OPEN_COMMAND,
+                        property_redirects::FIND_COMMAND,
+                        property_redirects::ADD_COMMAND,
+                    ] },
                 },
                 "serverInfo": { "name": "wu-unreal", "version": env!("CARGO_PKG_VERSION") },
             }))),
@@ -176,19 +182,29 @@ impl Blueprints {
     }
 
     fn execute(&self, params: &Value) -> Value {
-        match self.open(params) {
-            Ok(Some(message)) => show_message(MessageType::Info, &message),
-            Ok(None) => {}
-            Err(error) => show_message(MessageType::Error, &format!("{error:#}")),
-        }
-        Value::Null
+        let command = params.get("command").and_then(Value::as_str);
+        let result = match command {
+            Some(property_redirects::FIND_COMMAND) => {
+                command_argument(params).map(|renamed| json!(property_redirects::find(&renamed)))
+            }
+            Some(property_redirects::ADD_COMMAND) => {
+                command_argument(params).map(|added| json!(property_redirects::add(&added)))
+            }
+            Some(blueprint_results::OPEN_COMMAND) => self.open(params).map(|message| {
+                if let Some(message) = message {
+                    show_message(MessageType::Info, &message);
+                }
+                Value::Null
+            }),
+            _ => Err(anyhow!("unknown command {command:?}")),
+        };
+        result.unwrap_or_else(|error| {
+            show_message(MessageType::Error, &format!("{error:#}"));
+            Value::Null
+        })
     }
 
     fn open(&self, params: &Value) -> Result<Option<String>> {
-        let command = params.get("command").and_then(Value::as_str);
-        if command != Some(blueprint_results::OPEN_COMMAND) {
-            bail!("unknown command {command:?}");
-        }
         let path = params
             .pointer("/arguments/0/path")
             .and_then(Value::as_str)
@@ -200,6 +216,13 @@ impl Blueprints {
         let project = Project::locate(&self.project_dir)?;
         blueprint_results::open(&project, Path::new(path), line as usize)
     }
+}
+
+fn command_argument<T: DeserializeOwned>(params: &Value) -> Result<T> {
+    let argument = params
+        .pointer("/arguments/0")
+        .context("no argument given")?;
+    Ok(T::deserialize(argument)?)
 }
 
 #[derive(Clone, Copy)]
