@@ -753,7 +753,8 @@ fn write_clangd_config(project_dir: &Path) -> Result<()> {
         // The user has their own; leave it alone.
         return Ok(());
     }
-    let mut added_flags = vec!["/U_MSVC_TRADITIONAL".to_string()];
+    // Without a compile database clangd takes `/U` for a file name.
+    let mut added_flags = vec!["-U_MSVC_TRADITIONAL".to_string()];
     if let Some(minor) = msvc_toolset_minor(&project_dir.join("compile_commands.json")) {
         // clang-cl claims MSVC 19.33 by default; Unreal static_asserts on newer.
         added_flags.push(format!("-fms-compatibility-version=19.{minor}"));
@@ -1455,7 +1456,7 @@ mod tests {
         let config = fs::read_to_string(dir.path().join(".clangd")).unwrap();
         assert!(config.contains("\n  Remove: ["), "{config}");
         assert!(
-            config.contains("\n  Add: [/U_MSVC_TRADITIONAL, -fms-compatibility-version=19.50]")
+            config.contains("\n  Add: [-U_MSVC_TRADITIONAL, -fms-compatibility-version=19.50]")
         );
         assert!(config.contains("\n  PathMatch: .*\\.generated\\.h\n"));
 

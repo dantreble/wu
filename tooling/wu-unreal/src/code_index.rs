@@ -609,7 +609,7 @@ pub fn normalize(path: &Path) -> String {
 }
 
 /// Windows opens a file under any casing of its name.
-fn file_key(path: &str) -> String {
+pub fn file_key(path: &str) -> String {
     if cfg!(windows) {
         path.to_lowercase()
     } else {

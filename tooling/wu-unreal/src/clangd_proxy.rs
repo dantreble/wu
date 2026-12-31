@@ -5,7 +5,7 @@
 //! nothing waits for clangd to compile the engine.
 
 use crate::code_index::resolver::{Document, Resolver, Target};
-use crate::code_index::{CodeIndex, Found, is_source_file, normalize};
+use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
 use crate::index_command;
 use crate::lsp::{offset_at, read_body, write_body};
 use anyhow::{Context as _, Result};
@@ -513,6 +513,13 @@ impl Proxy {
                 match exact.get_mut("result").and_then(Value::as_array_mut) {
                     Some(locations) if !locations.is_empty() => {
                         let name = document.name(token).to_string();
+                        if !own.is_empty()
+                            && !locations
+                                .iter()
+                                .any(|location| self.confirms(location, &name, &own))
+                        {
+                            return Some(json!({ "result": own }));
+                        }
                         self.with_index(|index| {
                             let resolver = Resolver::new(index);
                             for location in locations {
@@ -571,6 +578,41 @@ impl Proxy {
                 Some(json!({ "result": own }))
             }
         }
+    }
+
+    /// Whether clangd's answer is the thing asked about. When it cannot find a
+    /// header, it answers with whatever surrounds the name instead.
+    fn confirms(&self, location: &Value, name: &str, own: &[Value]) -> bool {
+        let line_of = |location: &Value| {
+            let path = path_of(location.get("uri")?.as_str()?)?;
+            Some((path, location.pointer("/range/start/line")?.as_u64()?))
+        };
+        let Some((path, line)) = line_of(location) else {
+            return false;
+        };
+        // Names made by a macro are not in the text there.
+        if own.iter().any(|own| {
+            line_of(own).is_some_and(|(own_path, own_line)| {
+                own_line == line && file_key(&own_path) == file_key(&path)
+            })
+        }) {
+            return true;
+        }
+        let open = lock(&self.documents).get(&path).cloned();
+        let text = match open {
+            Some(text) => text,
+            None => match crate::code_index::read_source(Path::new(&path)) {
+                Ok(contents) => Arc::new(String::from_utf8_lossy(&contents).into_owned()),
+                Err(_) => return false,
+            },
+        };
+        let character = location
+            .pointer("/range/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        offset_at(&text, line as usize, character as usize)
+            .and_then(|offset| text.get(offset..))
+            .is_some_and(|text| text.trim_start_matches('~').starts_with(name))
     }
 
     /// The document and byte offset a request is about.
