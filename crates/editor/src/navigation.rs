@@ -1457,6 +1457,19 @@ impl Editor {
                     } else {
                         let pane = workspace.read(cx).active_pane().clone();
                         window.defer(cx, move |window, cx| {
+                            let opened_blueprint = workspace.update(cx, |workspace, cx| {
+                                let row = range.start.row;
+                                lsp_ext::open_blueprint_usage(
+                                    workspace,
+                                    &target_buffer,
+                                    row,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            if opened_blueprint {
+                                return;
+                            }
                             let target_editor: Entity<Self> =
                                 workspace.update(cx, |workspace, cx| {
                                     let preview_tabs_settings = PreviewTabsSettings::get_global(cx);
@@ -1936,6 +1949,19 @@ impl Editor {
                         let offset = editor.cursor_top_offset(cx);
 
                         window.defer(cx, move |window, cx| {
+                            let opened_blueprint = workspace.update(cx, |workspace, cx| {
+                                let row = target_ranges.first().map_or(0, |range| range.start.row);
+                                lsp_ext::open_blueprint_usage(
+                                    workspace,
+                                    &target_buffer,
+                                    row,
+                                    window,
+                                    cx,
+                                )
+                            });
+                            if opened_blueprint {
+                                return;
+                            }
                             let (target_editor, target_pane): (Entity<Self>, Entity<Pane>) =
                                 workspace.update(cx, |workspace, cx| {
                                     let requested_pane = if split {

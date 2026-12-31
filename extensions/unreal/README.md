@@ -3,15 +3,16 @@
 Open a `.uproject` in Wu and get an Unreal workflow built for a text
 editor: engine discovery, clangd with UnrealBuildTool's compile
 database, build configurations as tasks, debugging, specifier
-completion, and "open in IDE" from the Unreal Editor.
+completion, Blueprint usages of C++ code, and "open in IDE" from the
+Unreal Editor.
 
 It comes in three pieces:
 
 | Piece | Where | What it does |
 | --- | --- | --- |
-| `unreal` extension | `extensions/unreal` | Completion and hover docs for `UCLASS`/`UPROPERTY`/`UFUNCTION`/`meta=(...)` specifiers (via `wu-unreal lsp`), reflection snippets (`uclass`, `uprop`, `ufunc`, `urpc`, `ulog`, …), and JSON schemas for `.uproject`/`.uplugin`. |
+| `unreal` extension | `extensions/unreal` | Completion and hover docs for `UCLASS`/`UPROPERTY`/`UFUNCTION`/`meta=(...)` specifiers (via `wu-unreal lsp`), Blueprint usages in Find All References, reflection snippets (`uclass`, `uprop`, `ufunc`, `urpc`, `ulog`, …), and JSON schemas for `.uproject`/`.uplugin`. |
 | `wu-unreal` helper | `tooling/wu-unreal` | Finds the engine, writes the project model (`.wu/tasks.json`, `.wu/debug.json`, `.wu/settings.json`, `.clangd`), generates `compile_commands.json`, opens Wu, and runs the specifier language server. |
-| `WuSourceCodeAccess` plugin | `tooling/wu-unreal/unreal-plugin` | Unreal Editor plugin: double-clicking a C++ class, "Open Source Code" and compile errors open in Wu, in the project's window. |
+| `WuSourceCodeAccess` plugin | `tooling/wu-unreal/unreal-plugin` | Unreal Editor plugin: double-clicking a C++ class, "Open Source Code" and compile errors open in Wu, in the project's window. It also opens Blueprints picked in Wu. |
 
 To change this code, start with `tooling/wu-unreal/DEVELOPMENT.md`.
 
@@ -154,6 +155,28 @@ builds, then launches the editor under CodeLLDB. On Windows it also:
 Source paths are mapped so that breakpoints match: recent engines record files
 under `Z:\UEVFS` instead of their real folder.
 
+**Blueprint usages**: Find All References on a `UCLASS`, `USTRUCT`, `UENUM`,
+`UFUNCTION` or `UPROPERTY` also lists the Blueprints that use it: child classes,
+calls, events, property reads and writes, event dispatchers and changed
+defaults. Selecting one opens it in Unreal at the graph node, starting Unreal if
+it is not running. Opening needs the plugin (install step 4) and a Wu built from
+this fork; in other builds the result opens as text.
+
+wu-unreal reads the saved assets itself, so Unreal does not have to run. It keeps
+nothing in memory between searches: what it read is in
+`.wu/blueprint-usages.jsonl`, and later searches only read assets that changed.
+The first search reads every asset, and the C++ results wait for it. Also:
+
+- Changes that are not saved in Unreal are missing.
+- Assets last saved before Unreal 4.12, or by a version newer than 5.9, cannot be
+  read. Wu shows how many were left out.
+- Actors placed in levels, and the values changed on them, are not searched.
+- Names changed through core redirects are found once the Blueprint is resaved.
+- From a use such as `Door->Open()` the type of `Door` is not known, so usages
+  of every `Open` in the project are listed. From the declaration, only its own.
+- For engine classes, child Blueprints are found only through classes your
+  project declares.
+
 **Settings** (merged into `.wu/settings.json`, your own keys win):
 `Binaries`, `Intermediate`, `DerivedDataCache` and `Saved` are hidden;
 `.uproject`/`.uplugin` are JSON with schemas; C++ uses tabs, width 4, per the
@@ -170,7 +193,6 @@ re-running it replaces its own entries and leaves yours alone.
 
 These need Wu itself to change, not an extension:
 
-- No Blueprint usages or Blueprint-aware find references.
 - No build-configuration dropdown in the toolbar: use the task picker.
 - `SaveAllOpenDocuments` before hot reload / Live Coding is not supported,
   so save in Wu before compiling from the editor.

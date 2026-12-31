@@ -46375,6 +46375,115 @@ async fn test_open_docs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_blueprint_usages_open_in_unreal(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            references_provider: Some(lsp::OneOf::Left(true)),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["unreal.openBlueprint".to_string()],
+                ..lsp::ExecuteCommandOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn ˇopen() {}\n");
+
+    let usages_path = EditorLspTestContext::root_path()
+        .join("dir")
+        .join("BP_Door.blueprint-usages");
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.as_fake()
+        .insert_file(
+            &usages_path,
+            b"BP_Door\n\nEventGraph\n  Calls open".to_vec(),
+        )
+        .await;
+    let usage = lsp::Location {
+        uri: lsp::Uri::from_file_path(&usages_path).unwrap(),
+        range: lsp::Range::new(lsp::Position::new(3, 8), lsp::Position::new(3, 12)),
+    };
+    let (opened, mut opened_arguments) = mpsc::unbounded();
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| {
+            opened
+                .unbounded_send(params.arguments)
+                .expect("test should be running");
+            async move { Ok(None) }
+        });
+    let expected = vec![serde_json::json!({ "path": usages_path, "line": 3 })];
+    let editors = |cx: &mut EditorLspTestContext| {
+        cx.update_workspace(|workspace, _, cx| {
+            workspace.items_of_type::<Editor>(cx).collect::<Vec<_>>()
+        })
+    };
+
+    // The only reference opens right away.
+    let only_usage = usage.clone();
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| {
+            let usage = only_usage.clone();
+            async move { Ok(Some(vec![usage])) }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.find_all_references(
+            &FindAllReferences {
+                always_open_multibuffer: false,
+                ..FindAllReferences::default()
+            },
+            window,
+            cx,
+        )
+    })
+    .expect("should request references")
+    .await
+    .expect("references request should succeed");
+    cx.run_until_parked();
+    assert_eq!(opened_arguments.try_recv().ok(), Some(expected.clone()));
+    assert_eq!(editors(&mut cx).len(), 1);
+
+    // Among others, it opens when selected in the results.
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |params, _| {
+            let usage = usage.clone();
+            async move {
+                Ok(Some(vec![
+                    lsp::Location {
+                        uri: params.text_document_position.text_document.uri,
+                        range: lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 7)),
+                    },
+                    usage,
+                ]))
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.find_all_references(&FindAllReferences::default(), window, cx)
+    })
+    .expect("should request references")
+    .await
+    .expect("references request should succeed");
+    cx.run_until_parked();
+    assert!(opened_arguments.try_recv().is_err());
+    let results = editors(&mut cx)
+        .into_iter()
+        .find(|editor| cx.update(|_, cx| !editor.read(cx).buffer().read(cx).is_singleton()))
+        .expect("references should open in a multibuffer");
+    results.update_in(&mut cx.cx.cx, |results, window, cx| {
+        let text = results.text(cx);
+        let offset = text.find("Calls open").expect("usage should be listed");
+        results.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(offset)..MultiBufferOffset(offset)])
+        });
+        results.open_excerpts(&OpenExcerpts, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(opened_arguments.try_recv().ok(), Some(expected));
+    assert_eq!(editors(&mut cx).len(), 2);
+}
+
+#[gpui::test]
 async fn test_lsp_show_document(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(lsp::ServerCapabilities::default(), cx).await;

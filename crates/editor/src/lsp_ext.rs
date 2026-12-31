@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::Editor;
 use collections::{HashMap, HashSet};
 use futures::TryFutureExt;
-use gpui::{App, Entity, Task};
+use gpui::{App, Context, Entity, Task, Window};
 use gpui::{AsyncApp, FutureExt};
 use language::Buffer;
 use language::Language;
@@ -20,6 +20,62 @@ use task::TaskContext;
 use text::BufferId;
 use ui::SharedString;
 use util::ResultExt as _;
+use workspace::{Workspace, notifications::NotifyTaskExt as _};
+
+/// Lists what a Blueprint uses. Written by `wu-unreal`, the Unreal language server.
+const BLUEPRINT_USAGES_EXTENSION: &str = "blueprint-usages";
+const OPEN_BLUEPRINT_COMMAND: &str = "unreal.openBlueprint";
+
+/// Opens the usage on `row` in the Unreal Editor if `buffer` lists Blueprint
+/// usages. Returns false if the buffer should open as usual.
+pub(crate) fn open_blueprint_usage(
+    workspace: &mut Workspace,
+    buffer: &Entity<Buffer>,
+    row: u32,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> bool {
+    let Some(file) = project::File::from_dyn(buffer.read(cx).file()) else {
+        return false;
+    };
+    if file.path.extension() != Some(BLUEPRINT_USAGES_EXTENSION) {
+        return false;
+    }
+    let path = file.worktree.read(cx).absolutize(&file.path);
+    let worktree_id = file.worktree_id(cx);
+    let lsp_store = workspace.project().read(cx).lsp_store();
+    let server_id = lsp_store
+        .read(cx)
+        .language_server_statuses()
+        .filter(|(server_id, _)| {
+            lsp_store
+                .read(cx)
+                .lsp_server_capabilities
+                .get(server_id)
+                .and_then(|capabilities| capabilities.execute_command_provider.as_ref())
+                .is_some_and(|provider| {
+                    provider
+                        .commands
+                        .iter()
+                        .any(|command| command == OPEN_BLUEPRINT_COMMAND)
+                })
+        })
+        .find(|(_, status)| status.worktree.is_none_or(|id| id == worktree_id))
+        .map(|(server_id, _)| server_id);
+    // Without the server the list is still worth reading.
+    let Some(server_id) = server_id else {
+        return false;
+    };
+    let arguments = vec![serde_json::json!({
+        "path": path.to_string_lossy(),
+        "line": row,
+    })];
+    let open = lsp_store.update(cx, |lsp_store, cx| {
+        lsp_store.execute_lsp_command(server_id, OPEN_BLUEPRINT_COMMAND.to_string(), arguments, cx)
+    });
+    open.detach_and_notify_err(cx.weak_entity(), window, cx);
+    true
+}
 
 pub(crate) fn find_specific_language_server_in_selection<F>(
     editor: &Editor,

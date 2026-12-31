@@ -10310,6 +10310,13 @@ impl Editor {
                     };
 
                     for (buffer, (ranges, scroll_offset)) in new_selections_by_buffer {
+                        let row = ranges.first().map_or(0, |range| {
+                            buffer.read(cx).offset_to_point(range.start.0).row
+                        });
+                        if lsp_ext::open_blueprint_usage(workspace, &buffer, row, window, cx) {
+                            continue;
+                        }
+
                         let buffer_read = buffer.read(cx);
                         let (has_file, is_project_file) = if let Some(file) = buffer_read.file() {
                             (true, project::File::from_dyn(Some(file)).is_some())

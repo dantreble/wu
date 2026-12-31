@@ -1,8 +1,13 @@
 //! `wu-unreal`: open Unreal Engine projects in Wu.
 
+mod asset;
+mod blueprint_files;
+mod blueprint_results;
+mod cpp_symbols;
 mod engine;
 mod engine_database;
 mod engine_index;
+mod files;
 mod index_scope;
 mod integration;
 mod lsp;

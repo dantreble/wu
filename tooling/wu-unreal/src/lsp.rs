@@ -1,24 +1,29 @@
 //! `wu-unreal lsp`: a small language server that runs next to clangd and adds
 //! what clangd lacks for Unreal: completion and hover docs for the
 //! specifiers inside `UCLASS(...)`, `UPROPERTY(...)`, `UFUNCTION(...)` and
-//! `meta = (...)`.
+//! `meta = (...)`, and references from Blueprints.
 
+use crate::cpp_symbols::{self, Types};
 use crate::engine_index;
+use crate::project::Project;
 use crate::specifiers::{self, Macro, Specifier};
+use crate::{blueprint_files, blueprint_results};
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub fn serve() -> Result<()> {
     // Wu starts language servers in the project folder.
     let project_dir = std::env::current_dir()?;
+    let blueprints = Arc::new(Blueprints::new(project_dir.clone()));
     std::thread::spawn(move || engine_index::watch(&project_dir));
 
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
-    let stdout = std::io::stdout();
-    let mut writer = stdout.lock();
     let mut documents: HashMap<String, String> = HashMap::new();
 
     while let Some(message) = read_message(&mut reader)? {
@@ -32,6 +37,8 @@ pub fn serve() -> Result<()> {
                     "textDocumentSync": 1,
                     "completionProvider": { "triggerCharacters": ["(", ",", " "] },
                     "hoverProvider": true,
+                    "referencesProvider": true,
+                    "executeCommandProvider": { "commands": [blueprint_results::OPEN_COMMAND] },
                 },
                 "serverInfo": { "name": "wu-unreal", "version": env!("CARGO_PKG_VERSION") },
             }))),
@@ -69,6 +76,26 @@ pub fn serve() -> Result<()> {
             }
             "textDocument/completion" => Some(Ok(with_document(&documents, &params, completion))),
             "textDocument/hover" => Some(Ok(with_document(&documents, &params, hover))),
+            "textDocument/references" | "workspace/executeCommand" => {
+                // Searching can take a while, and completion must not wait for it.
+                let blueprints = blueprints.clone();
+                let document = document_position(&documents, &params)
+                    .map(|(text, offset)| (text.to_string(), offset));
+                let is_search = method == "textDocument/references";
+                let id = id.clone();
+                std::thread::spawn(move || {
+                    let result = if is_search {
+                        blueprints.references(document)
+                    } else {
+                        blueprints.execute(&params)
+                    };
+                    let response = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                    if let Err(error) = write_message(&response) {
+                        eprintln!("wu-unreal: {error:#}");
+                    }
+                });
+                None
+            }
             _ if id.is_some() => Some(Err(format!("method not supported: {method}"))),
             _ => None,
         };
@@ -82,10 +109,115 @@ pub fn serve() -> Result<()> {
                     "error": { "code": -32601, "message": message },
                 }),
             };
-            write_message(&mut writer, &response)?;
+            write_message(&response)?;
         }
     }
     Ok(())
+}
+
+/// Finds references to C++ symbols in Blueprints, and opens them in Unreal.
+struct Blueprints {
+    project_dir: PathBuf,
+    /// Searches share the files they write.
+    searching: Mutex<()>,
+    reported_unreadable: AtomicBool,
+}
+
+impl Blueprints {
+    fn new(project_dir: PathBuf) -> Self {
+        Self {
+            project_dir,
+            searching: Mutex::new(()),
+            reported_unreadable: AtomicBool::new(false),
+        }
+    }
+
+    fn references(&self, document: Option<(String, usize)>) -> Value {
+        let Some((text, offset)) = document else {
+            return json!([]);
+        };
+        let _searching = self
+            .searching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match self.find_references(&text, offset) {
+            Ok(locations) => Value::Array(locations),
+            Err(error) => {
+                // As a failed response it would only reach Wu's log.
+                show_message(MessageType::Error, &format!("Blueprint usages: {error:#}"));
+                json!([])
+            }
+        }
+    }
+
+    fn find_references(&self, text: &str, offset: usize) -> Result<Vec<Value>> {
+        // The server also runs in C++ projects that have nothing to do with Unreal.
+        let Ok(project) = Project::locate(&self.project_dir) else {
+            return Ok(Vec::new());
+        };
+        let mut types = Types::scan(&project.dir);
+        types.add(text);
+        let Some(symbol) = cpp_symbols::symbol_at(text, offset, &types) else {
+            return Ok(Vec::new());
+        };
+        let usages = blueprint_files::find(&project.dir, &symbol, &types)?;
+        if let Some((package, error)) = usages.unreadable.first()
+            && !self.reported_unreadable.swap(true, Ordering::Relaxed)
+        {
+            show_message(
+                MessageType::Warning,
+                &format!(
+                    "Blueprint usages leave out {} assets that could not be read, such as {package}: {error}",
+                    usages.unreadable.len()
+                ),
+            );
+        }
+        blueprint_results::locations(&project.dir, &usages.assets)
+    }
+
+    fn execute(&self, params: &Value) -> Value {
+        match self.open(params) {
+            Ok(Some(message)) => show_message(MessageType::Info, &message),
+            Ok(None) => {}
+            Err(error) => show_message(MessageType::Error, &format!("{error:#}")),
+        }
+        Value::Null
+    }
+
+    fn open(&self, params: &Value) -> Result<Option<String>> {
+        let command = params.get("command").and_then(Value::as_str);
+        if command != Some(blueprint_results::OPEN_COMMAND) {
+            bail!("unknown command {command:?}");
+        }
+        let path = params
+            .pointer("/arguments/0/path")
+            .and_then(Value::as_str)
+            .context("no path given")?;
+        let line = params
+            .pointer("/arguments/0/line")
+            .and_then(Value::as_u64)
+            .context("no line given")?;
+        let project = Project::locate(&self.project_dir)?;
+        blueprint_results::open(&project, Path::new(path), line as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MessageType {
+    Error = 1,
+    Warning = 2,
+    Info = 3,
+}
+
+fn show_message(kind: MessageType, message: &str) {
+    let notification = json!({
+        "jsonrpc": "2.0",
+        "method": "window/showMessage",
+        "params": { "type": kind as u8, "message": message },
+    });
+    if let Err(error) = write_message(&notification) {
+        eprintln!("wu-unreal: {error:#}");
+    }
 }
 
 fn with_document(
@@ -93,25 +225,25 @@ fn with_document(
     params: &Value,
     handler: fn(&str, usize) -> Value,
 ) -> Value {
-    let Some(text) = params
-        .pointer("/textDocument/uri")
-        .and_then(Value::as_str)
-        .and_then(|uri| documents.get(uri))
-    else {
-        return Value::Null;
-    };
-    let line = params
-        .pointer("/position/line")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    let character = params
-        .pointer("/position/character")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
-    match offset_at(text, line, character) {
-        Some(offset) => handler(text, offset),
+    match document_position(documents, params) {
+        Some((text, offset)) => handler(text, offset),
         None => Value::Null,
     }
+}
+
+fn document_position<'a>(
+    documents: &'a HashMap<String, String>,
+    params: &Value,
+) -> Option<(&'a str, usize)> {
+    let uri = params.pointer("/textDocument/uri")?.as_str()?;
+    let text = documents.get(uri)?;
+    let position = |name: &str| params.pointer(name).and_then(Value::as_u64).unwrap_or(0) as usize;
+    let offset = offset_at(
+        text,
+        position("/position/line"),
+        position("/position/character"),
+    )?;
+    Some((text, offset))
 }
 
 fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
@@ -143,8 +275,10 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
     Ok(Some(serde_json::from_slice(&body)?))
 }
 
-fn write_message(writer: &mut impl Write, message: &Value) -> Result<()> {
+/// Several threads answer requests, so each message is written in one go.
+fn write_message(message: &Value) -> Result<()> {
     let body = serde_json::to_string(message)?;
+    let mut writer = std::io::stdout().lock();
     write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())?;
     writer.flush()?;
     Ok(())

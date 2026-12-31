@@ -9,6 +9,9 @@ covers using it.
 | --- | --- |
 | Helper: engine discovery, compile database, tasks, debug scenarios, specifier server | `tooling/wu-unreal/src` |
 | LLDB script: symbol loading, corrected PDBs, variable summaries | `tooling/wu-unreal/src/unreal_debugger.py`, embedded in the helper |
+| Reading assets | `tooling/wu-unreal/src/asset.rs` |
+| Blueprint usages: search and cache, C++ symbols, results | `blueprint_files.rs`, `cpp_symbols.rs`, `blueprint_results.rs` in `tooling/wu-unreal/src` |
+| Opening a usage from Wu's results | `open_blueprint_usage` in `crates/editor/src/lsp_ext.rs`, then `WuBlueprintOpener.cpp` in the plugin |
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
 | Extension | `extensions/unreal` |
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |
@@ -68,6 +71,14 @@ this work.
   indexed. It is loading the saved index, not starting again.
 - **Release tags must not start with `v`**, which starts the release workflow.
 
+- **Raise `CACHE_VERSION`** in `blueprint_files.rs` when `asset.rs` reads something
+  new, or projects keep the old entries.
+- **A new Unreal version can change the asset format.** Compare
+  `EUnrealEngineObjectUE5Version` and the files named at the top of `asset.rs`,
+  then raise `NEWEST_UE5_VERSION`. Until then its assets are reported as unreadable.
+- **Do not commit Epic's assets as test data.** Their license forbids it; the
+  tests in `asset.rs` write their own.
+
 ## Open problems
 
 - **Indexing the engine for the first time is slow.** The index is not shared
@@ -77,7 +88,9 @@ this work.
   later stops skip the request. Calling `activate_window` on every stop, and
   returning early in `activate` (`crates/gpui_windows/src/window.rs`) when
   `GetForegroundWindow()` is already this window, should fix it.
-- **Not tried yet:** the `DebugGame` scenario, and a source build of the engine
-  with the current debugger script.
+- **Not tried yet:** opening a Blueprint usage in a running Unreal Editor (the
+  plugin has not been compiled since `WuBlueprintOpener` was added), the
+  `DebugGame` scenario, and a source build of the engine with the current
+  debugger script.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.

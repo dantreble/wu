@@ -24,6 +24,18 @@ const PLUGIN_FILES: &[(&str, &str)] = &[
         ),
     ),
     (
+        "Source/WuSourceCodeAccess/Private/WuBlueprintOpener.cpp",
+        include_str!(
+            "../unreal-plugin/WuSourceCodeAccess/Source/WuSourceCodeAccess/Private/WuBlueprintOpener.cpp"
+        ),
+    ),
+    (
+        "Source/WuSourceCodeAccess/Private/WuBlueprintOpener.h",
+        include_str!(
+            "../unreal-plugin/WuSourceCodeAccess/Source/WuSourceCodeAccess/Private/WuBlueprintOpener.h"
+        ),
+    ),
+    (
         "Source/WuSourceCodeAccess/Private/WuSourceCodeAccessModule.cpp",
         include_str!(
             "../unreal-plugin/WuSourceCodeAccess/Source/WuSourceCodeAccess/Private/WuSourceCodeAccessModule.cpp"
@@ -72,6 +84,17 @@ pub fn install_plugin(
         )?;
     }
     Ok(destination)
+}
+
+/// Whether the project has this version of the plugin's source.
+pub fn is_plugin_current(project: &Project) -> bool {
+    let plugin = project.dir.join("Plugins/Developer").join(PLUGIN_NAME);
+    PLUGIN_FILES.iter().all(|(relative, contents)| {
+        fs::read_to_string(plugin.join(relative)).is_ok_and(|installed| {
+            // Version control may have changed the line endings.
+            installed.lines().eq(contents.lines())
+        })
+    })
 }
 
 /// Sets `key=value` in `[section]`, creating the file or section as needed.
