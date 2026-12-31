@@ -7,10 +7,11 @@
 //! The files come from the templates the engine ships, the ones Unreal's own
 //! "New C++ Class" wizard fills in, and go where that wizard would put them.
 
-use crate::code_index::scanner::{EXPORTED, FINAL, UNREAL_CLASS};
+use crate::code_index::scanner::{EXPORTED, FINAL, Lexer, TokenKind, UNREAL_CLASS};
 use crate::code_index::{Found, Index, file_key, normalize};
 use crate::engine::{self, Engine};
 use crate::index_command;
+use crate::modules::Modules;
 use crate::project::Project;
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -301,7 +302,8 @@ fn module_of<'a>(modules: &'a [Module], folder: &str) -> Option<(&'a Module, Vec
 }
 
 /// A header's module and the path to include it by: `Engine` and
-/// `GameFramework/Actor.h`. `None` when other modules cannot include it.
+/// `GameFramework/Actor.h`. `None` when other modules cannot include it. The
+/// module is empty when it has no folder of its own to be named after.
 fn public_header(path: &str) -> Option<(&str, &str)> {
     let (_, inside) = path.rsplit_once("/Source/")?;
     let mut position = 0;
@@ -402,12 +404,13 @@ fn list_classes(
         engine_index.prepare()?;
     }
 
+    let mut engine_modules = Modules::default();
     let mut classes = own_classes;
     classes.extend(
         engine_index
             .symbols_flagged(UNREAL_CLASS)
             .iter()
-            .filter_map(engine_parent),
+            .filter_map(|found| engine_parent(found, &mut engine_modules)),
     );
     taken
         .lock()
@@ -456,13 +459,21 @@ fn parent(found: &Found) -> Parent {
     }
 }
 
-fn engine_parent(found: &Found) -> Option<Parent> {
+fn engine_parent(found: &Found, modules: &mut Modules) -> Option<Parent> {
     if !can_be_parent(found) || found.symbol.flags & EXPORTED == 0 {
         return None;
     }
     let (module, include) = public_header(&found.path)?;
+    let module = if module.is_empty() {
+        // Some plugins have their one module directly in `Source`.
+        modules
+            .containing(&found.path)
+            .map_or_else(String::new, |module| module.name)
+    } else {
+        module.to_string()
+    };
     Some(Parent {
-        module: module.to_string(),
+        module,
         include: include.to_string(),
         ..parent(found)
     })
@@ -810,12 +821,20 @@ fn plan(
         ));
     }
     let build_file = format!("{}.Build.cs", module.name);
-    if let Ok(rules) = fs::read_to_string(module.path.join(&build_file)) {
+    if let Ok(rules) = fs::read(module.path.join(&build_file)) {
+        // C# has the comments and strings of C++. Unreal's own template names
+        // Slate in a comment.
+        let named: Vec<&[u8]> = Lexer::new(&rules)
+            .filter(|token| token.kind == TokenKind::String)
+            .filter_map(|token| rules.get(token.start..token.end))
+            .collect();
         let missing: Vec<&str> = parent
             .modules()
             .into_iter()
             .filter(|name| {
-                !name.is_empty() && *name != module.name && !rules.contains(&format!("\"{name}\""))
+                !name.is_empty()
+                    && *name != module.name
+                    && !named.contains(&format!("\"{name}\"").as_bytes())
             })
             .collect();
         if !missing.is_empty() {
@@ -1035,7 +1054,8 @@ mod tests {
         write("Game/Shooter.uproject", "{}");
         write(
             "Game/Source/Shooter/Shooter.Build.cs",
-            r#"PublicDependencyModuleNames.AddRange(new string[] { "Core", "Engine" });"#,
+            r#"PublicDependencyModuleNames.AddRange(new string[] { "Core", "Engine", "SlateCore" });
+            // PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });"#,
         );
         write("Game/Source/Shooter/Public/Weapon.h", "");
         write("Game/Source/AnEditor/AnEditor.Build.cs", "");
@@ -1253,6 +1273,11 @@ mod tests {
                 .warnings
         };
         assert!(warnings(widget)[0].contains("doesn't list UMG"));
+        let slate = Parent {
+            kind: ParentKind::SlateWidget,
+            ..Parent::default()
+        };
+        assert!(warnings(slate)[0].contains("doesn't list Slate. "));
         let hidden = Parent {
             name: "ULoot".into(),
             module: "Loot".into(),
@@ -1291,6 +1316,15 @@ mod tests {
         )
         .unwrap();
 
+        let plugin = fixture.engine.root.join("Engine/Source/Graph/Source");
+        fs::create_dir_all(plugin.join("Public")).unwrap();
+        fs::write(plugin.join("ReplicationGraph.Build.cs"), "").unwrap();
+        fs::write(
+            plugin.join("Public/Graph.h"),
+            "UCLASS(MinimalAPI) class UZGraph : public UObject { };",
+        )
+        .unwrap();
+
         let index_of = |folder: PathBuf, name: &str| {
             let directory = fixture.directory.path().join("index");
             let mut index = Index::open(vec![folder], directory, name.into());
@@ -1304,14 +1338,16 @@ mod tests {
         let classes: Vec<Parent> = engine
             .symbols_flagged(UNREAL_CLASS)
             .iter()
-            .filter_map(engine_parent)
+            .filter_map(|found| engine_parent(found, &mut Modules::default()))
             .collect();
         let classes = sorted(classes);
         let names: Vec<&str> = classes.iter().map(|class| class.name.as_str()).collect();
-        assert_eq!(names, ["AExported", "UThing"]);
+        assert_eq!(names, ["AExported", "UThing", "UZGraph"]);
         assert_eq!(classes[1].base, "UObject");
         assert_eq!(classes[1].module, "Engine");
         assert_eq!(classes[1].include, "Things/Thing.h");
+        assert_eq!(classes[2].module, "ReplicationGraph");
+        assert_eq!(classes[2].include, "Graph.h");
 
         let mut taken = TakenNames::default();
         taken.add(&engine);
