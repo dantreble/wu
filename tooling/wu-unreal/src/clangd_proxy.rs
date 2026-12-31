@@ -4,6 +4,8 @@
 //! Questions about the rest of the code are answered from wu's own index, so
 //! nothing waits for clangd to compile the engine.
 
+mod rename;
+
 use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
 use crate::index_command;
@@ -15,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -29,6 +31,8 @@ const DEFINITION_PATIENCE: Duration = Duration::from_secs(5);
 /// Words whose definition has another name.
 const NAMED_ELSEWHERE: &[&str] = &["auto", "decltype", "final", "operator", "override", "this"];
 const INDEX_POLL: Duration = Duration::from_millis(10);
+/// From the protocol: a valid request that could not be done.
+const REQUEST_FAILED: i32 = -32803;
 const SYMBOL_LIMIT: usize = 200;
 const WATCH_REGISTRATION: &str = "wu-unreal/watch";
 const PROGRESS_REQUEST: &str = "wu-unreal/progress";
@@ -83,6 +87,9 @@ struct Proxy {
     /// Set once part of the index, usually the project's, can be searched while
     /// the engine is still being read.
     is_index_searchable: AtomicBool,
+    /// Set once the index has every change made since it was saved.
+    is_index_current: AtomicBool,
+    next_request: AtomicU64,
     documents: Mutex<HashMap<String, Arc<String>>>,
     /// Files whose contents the index has not seen.
     changed: Mutex<HashSet<String>>,
@@ -113,6 +120,8 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         index: RwLock::new(None),
         is_index_ready: AtomicBool::new(false),
         is_index_searchable: AtomicBool::new(false),
+        is_index_current: AtomicBool::new(false),
+        next_request: AtomicU64::new(0),
         documents: Mutex::default(),
         changed: Mutex::default(),
         client: Mutex::new(BufWriter::new(std::io::stdout())),
@@ -232,6 +241,7 @@ impl Proxy {
             "textDocument/definition"
             | "textDocument/references"
             | "textDocument/implementation"
+            | "textDocument/rename"
             | "workspace/symbol" => {
                 let message: Value = serde_json::from_slice(&body)?;
                 let id = envelope.id.context("a request without an id")?;
@@ -343,6 +353,8 @@ impl Proxy {
         // Unsaved text takes the place of what was read from disk.
         let open: Vec<String> = lock(&self.documents).keys().cloned().collect();
         lock(&self.changed).extend(open);
+        self.is_index_current
+            .store(result.is_ok(), Ordering::Release);
         report(json!({ "kind": "end" }))?;
         result
     }
@@ -468,6 +480,9 @@ impl Proxy {
             let token = document.token_at(offset)?;
             Some((document, token))
         });
+        if method == "textDocument/rename" {
+            return self.rename(params, place, clangd);
+        }
         let name = place
             .as_ref()
             .map(|(document, token)| document.name(*token));
@@ -602,6 +617,105 @@ impl Proxy {
                 Some(json!({ "result": own }))
             }
         }
+    }
+
+    fn rename(
+        &self,
+        params: &Value,
+        place: Option<(Document, usize)>,
+        clangd: &mpsc::Receiver<Value>,
+    ) -> Option<Value> {
+        // clangd's answer is needed even so: it checks the new name.
+        let mut answer = clangd.recv().ok()?;
+        let has_edit = answer.get("result").is_some_and(Value::is_object);
+        let Some((document, token)) = place.filter(|_| has_edit) else {
+            return Some(answer);
+        };
+        let name = document.name(token);
+        let is_private =
+            !rename::is_header(&document.path) && self.is_declared_here(params, &document.path);
+        let refuse = |reason: String| {
+            let message = format!("Nothing was renamed: {reason}");
+            Some(json!({ "error": { "code": REQUEST_FAILED, "message": message } }))
+        };
+        let deadline = Instant::now() + DEFINITION_PATIENCE;
+        while !self.is_index_current.load(Ordering::Acquire) {
+            if is_private {
+                return Some(answer);
+            }
+            if Instant::now() >= deadline {
+                return refuse(format!(
+                    "the code index is not ready, so uses of {name} in other files could be missed"
+                ));
+            }
+            std::thread::sleep(INDEX_POLL);
+        }
+        match self.with_index(|index| rename::uses(index, &document, token, is_private)) {
+            Some(rename::Uses::OnlyHere) => Some(answer),
+            Some(rename::Uses::Everywhere { certain, unsure }) => {
+                let new_name = params.get("newName")?.as_str()?;
+                rename::add_uses(answer.get_mut("result")?, &certain, name, new_name);
+                if unsure > 0 {
+                    self.warn(&format!(
+                        "{unsure} other uses of the name {name} were not renamed, because it is unclear what they refer to"
+                    ));
+                }
+                Some(answer)
+            }
+            Some(rename::Uses::Engine) => refuse(format!("{name} is declared in the engine")),
+            Some(rename::Uses::Unknown) | None => refuse(format!(
+                "other files use the name {name}, and it is unclear whether they mean this one"
+            )),
+        }
+    }
+
+    fn warn(&self, message: &str) {
+        let sent = self.send_to_client(&json!({
+            "jsonrpc": "2.0",
+            "method": "window/showMessage",
+            "params": { "type": 2, "message": message },
+        }));
+        if let Err(error) = sent {
+            eprintln!("wu-unreal: showing a warning: {error:#}");
+        }
+    }
+
+    /// Whether clangd finds the declaration in the same file, which for a `.cpp`
+    /// file means that no other file can use it.
+    fn is_declared_here(&self, params: &Value, path: &str) -> bool {
+        let answer = self.ask_clangd(
+            "textDocument/declaration",
+            json!({
+                "textDocument": params.get("textDocument"),
+                "position": params.get("position"),
+            }),
+        );
+        let locations = answer
+            .as_ref()
+            .and_then(|answer| answer.get("result")?.as_array());
+        locations.is_some_and(|locations| {
+            !locations.is_empty()
+                && locations.iter().all(|location| {
+                    location
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .and_then(path_of)
+                        .is_some_and(|declared| file_key(&declared) == file_key(path))
+                })
+        })
+    }
+
+    fn ask_clangd(&self, method: &str, params: Value) -> Option<Value> {
+        let number = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let id = json!(format!("wu-unreal/request/{number}"));
+        let (sender, receiver) = mpsc::channel();
+        lock(&self.waiting).insert(id.to_string(), sender);
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(error) = self.send_to_clangd(request.to_string().as_bytes()) {
+            eprintln!("wu-unreal: asking clangd for {method}: {error:#}");
+            return None;
+        }
+        receiver.recv().ok()
     }
 
     /// Whether clangd's answer is the thing asked about. When it cannot find a
