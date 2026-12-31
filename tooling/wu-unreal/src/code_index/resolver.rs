@@ -76,6 +76,15 @@ impl Document {
         }
     }
 
+    /// The tokens of preprocessor lines, without their `#`.
+    pub fn directives(&self) -> &[Token] {
+        &self.directives
+    }
+
+    pub fn is_directive(&self, index: usize) -> bool {
+        index >= self.tokens.len()
+    }
+
     fn text(&self, index: usize) -> &str {
         self.token(index)
             .map_or("", |token| token.text(&self.source))
@@ -681,6 +690,21 @@ impl<'a> Resolver<'a> {
                 document.text(*index) == name
                     && query.target(*index, 0) == Some(Target::Local(declaration))
             })
+            .collect()
+    }
+
+    /// Members called `name` in the classes of `target`, and in those they derive
+    /// from or that derive from them.
+    pub fn related_members(&self, name: &str, target: &[Found]) -> Vec<Found> {
+        self.symbols_named(name)
+            .iter()
+            .filter(|found| {
+                matches!(found.symbol.kind, SymbolKind::Method | SymbolKind::Field)
+                    && target.iter().any(|target| {
+                        self.is_related(&target.symbol.container, &found.symbol.container)
+                    })
+            })
+            .cloned()
             .collect()
     }
 

@@ -72,6 +72,9 @@ this work.
 - **wu merges the answers of all language servers**, so the index answers through
   `wu-unreal clangd`, which sits between wu and clangd, instead of as a second
   server that would list everything twice.
+- **clangd without its index knows no headers to include.** `missing_includes.rs`
+  adds them to clangd's completions and code actions. Completion runs on every
+  key press, so it reads the index without first updating it.
 - **Windows cannot replace a mapped file.** Each saved index gets a new name, and
   older ones are deleted once nothing has them open.
 - **tree-sitter was tried for the index.** It ran at 7 MB/s and failed to parse
