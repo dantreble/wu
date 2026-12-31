@@ -1,15 +1,25 @@
 #include "WuSourceCodeAccessor.h"
 
+#include "Async/Async.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/OutputDevice.h"
+#include "Misc/OutputDeviceRedirector.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
 
 #define LOCTEXT_NAMESPACE "WuSourceCodeAccessor"
 
+DEFINE_LOG_CATEGORY_STATIC(LogWuSourceCodeAccess, Log, All);
+
 namespace
 {
+	/** Longest that a compile waits for Wu. */
+	constexpr double SaveTimeoutSeconds = 10.0;
+
 	FString Quote(const FString& Value)
 	{
 		return FString::Printf(TEXT("\"%s\""), *Value);
@@ -34,21 +44,137 @@ namespace
 		}
 		return Value;
 	}
+
+	/** Saves the files edited in the project's Wu window. Does nothing if Wu is not running. */
+	bool SaveAllInWu(const FString& WuCli, const FString& ProjectDirectory)
+	{
+		if (WuCli.IsEmpty())
+		{
+			return false;
+		}
+		FProcHandle Handle = FPlatformProcess::CreateProc(
+			*WuCli, *FString::Printf(TEXT("--save-all %s"), *Quote(ProjectDirectory)),
+			/*bLaunchDetached*/ true,
+			/*bLaunchHidden*/ true,
+			/*bLaunchReallyHidden*/ true,
+			nullptr, 0, nullptr, nullptr);
+		if (!Handle.IsValid())
+		{
+			return false;
+		}
+		const double Deadline = FPlatformTime::Seconds() + SaveTimeoutSeconds;
+		while (FPlatformProcess::IsProcRunning(Handle) && FPlatformTime::Seconds() < Deadline)
+		{
+			FPlatformProcess::Sleep(0.005f);
+		}
+		int32 ExitCode = INDEX_NONE;
+		const bool bSaved = FPlatformProcess::GetProcReturnCode(Handle, &ExitCode) && ExitCode == 0;
+		FPlatformProcess::CloseProc(Handle);
+		return bSaved;
+	}
 }
+
+/**
+ * Live Coding neither calls SaveAllOpenDocuments nor has a delegate for the start of a
+ * compile. It does log a line from the thread that tells the compiler to go ahead, for the
+ * shortcut as well as the button. Log devices that take lines from any thread run inside
+ * that call, so waiting here holds the compile back until the files are on disk.
+ */
+class FWuLiveCodingListener final : public FOutputDevice
+{
+public:
+	FWuLiveCodingListener()
+	{
+		GLog->AddOutputDevice(this);
+	}
+
+	virtual ~FWuLiveCodingListener() override
+	{
+		if (GLog)
+		{
+			GLog->RemoveOutputDevice(this);
+		}
+	}
+
+	void SetPaths(const FString& InWuCli, const FString& InProjectDirectory)
+	{
+		FScopeLock Lock(&PathsLock);
+		WuCli = InWuCli;
+		ProjectDirectory = InProjectDirectory;
+	}
+
+	virtual bool CanBeUsedOnAnyThread() const override { return true; }
+	virtual bool CanBeUsedOnMultipleThreads() const override { return true; }
+
+	virtual void Serialize(const TCHAR* Message, ELogVerbosity::Type Verbosity, const FName& Category) override
+	{
+		if (Category != LiveCodingCategory
+			|| FCString::Strcmp(Message, TEXT("Starting Live Coding compile.")) != 0
+			|| IsInGameThread())
+		{
+			return;
+		}
+
+		FString Cli;
+		FString Directory;
+		{
+			FScopeLock Lock(&PathsLock);
+			Cli = WuCli;
+			Directory = ProjectDirectory;
+		}
+		if (Cli.IsEmpty())
+		{
+			return;
+		}
+
+		// This thread holds a lock on the log, so anything that may log runs on another
+		// one, and a deadlock between them ends with the timeout.
+		TSharedRef<TPromise<void>, ESPMode::ThreadSafe> Finished = MakeShared<TPromise<void>, ESPMode::ThreadSafe>();
+		TFuture<void> Future = Finished->GetFuture();
+		Async(EAsyncExecution::Thread, [Finished, Cli, Directory]()
+		{
+			const bool bSaved = SaveAllInWu(Cli, Directory);
+			Finished->SetValue();
+			if (!bSaved)
+			{
+				UE_LOG(LogWuSourceCodeAccess, Warning,
+					TEXT("Wu did not save every file before this Live Coding compile. Look for files that also changed on disk."));
+			}
+		});
+		Future.WaitFor(FTimespan::FromSeconds(SaveTimeoutSeconds));
+	}
+
+private:
+	const FName LiveCodingCategory = TEXT("LogLiveCoding");
+	FCriticalSection PathsLock;
+	FString WuCli;
+	FString ProjectDirectory;
+};
+
+FWuSourceCodeAccessor::FWuSourceCodeAccessor() = default;
+FWuSourceCodeAccessor::~FWuSourceCodeAccessor() = default;
 
 void FWuSourceCodeAccessor::Startup()
 {
+#if PLATFORM_WINDOWS
+	LiveCodingListener = MakeUnique<FWuLiveCodingListener>();
+#endif
 	RefreshAvailability();
 }
 
 void FWuSourceCodeAccessor::Shutdown()
 {
+	LiveCodingListener.Reset();
 }
 
 void FWuSourceCodeAccessor::RefreshAvailability()
 {
 	WuCli = FindWuCli();
 	WuUnreal = FindWuUnreal();
+	if (LiveCodingListener)
+	{
+		LiveCodingListener->SetPaths(WuCli, ProjectDirectory());
+	}
 }
 
 FString FWuSourceCodeAccessor::FindOnPath(const FString& Name)
@@ -238,8 +364,7 @@ bool FWuSourceCodeAccessor::AddSourceFiles(const TArray<FString>& AbsoluteSource
 
 bool FWuSourceCodeAccessor::SaveAllOpenDocuments() const
 {
-	// Wu has no remote "save all" command yet.
-	return false;
+	return SaveAllInWu(WuCli, ProjectDirectory());
 }
 
 void FWuSourceCodeAccessor::Tick(const float DeltaTime)
