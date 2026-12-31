@@ -735,6 +735,15 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// The `UPROPERTY` specifiers that name a function.
+const PROPERTY_FUNCTIONS: &[&str] = &[
+    "ReplicatedUsing",
+    "BlueprintGetter",
+    "BlueprintSetter",
+    "Getter",
+    "Setter",
+];
+
 /// How a function's parameter types are written, to match a declaration with
 /// its definition. Their names may differ.
 fn parameter_types(found: &Found) -> Option<Vec<String>> {
@@ -864,12 +873,43 @@ impl Query<'_> {
                     .then(|| Target::Symbols(members.into_iter().cloned().collect()))
             }
             _ => {
+                if let Some(functions) = self.property_function(token, name) {
+                    return (!functions.is_empty()).then_some(Target::Symbols(functions));
+                }
                 if let Some(local) = self.local(token, name) {
                     return Some(Target::Local(local));
                 }
                 non_empty(self.unqualified(token, name))
             }
         }
+    }
+
+    /// `OnRep_Ammo` in `UPROPERTY(ReplicatedUsing = OnRep_Ammo)`: a member of the
+    /// class that declares the property.
+    fn property_function(&self, token: usize, name: &str) -> Option<Vec<Found>> {
+        let document = self.document;
+        let key = token.checked_sub(2)?;
+        if !document.is(key + 1, b'=')
+            || !PROPERTY_FUNCTIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(document.text(key)))
+        {
+            return None;
+        }
+        let here = document.token(token)?;
+        let column = column_at(&document.source, here.start);
+        let property = document
+            .symbols
+            .symbols
+            .iter()
+            .filter(|symbol| (symbol.line, symbol.column) > (here.line, column))
+            .min_by_key(|symbol| (symbol.line, symbol.column))
+            .filter(|symbol| symbol.kind == SymbolKind::Field)?;
+        let property = Found {
+            path: document.path.clone(),
+            symbol: property.clone(),
+        };
+        Some(self.resolver.related_members(name, &[property]))
     }
 
     /// The declaration and definitions of a symbol declared in this document.

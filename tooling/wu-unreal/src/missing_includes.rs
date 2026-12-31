@@ -514,13 +514,11 @@ pub fn add_completions(answer: &mut Value, prefix: &str, items: Vec<Value>, is_c
     };
     for item in &mut listed {
         leave_out_system_headers(item);
+        include_definition(item, &items);
     }
     let names: HashSet<String> = listed
         .iter()
-        .filter_map(|item| {
-            let name = item.get("filterText").or_else(|| item.get("label"))?;
-            Some(name.as_str()?.trim_start_matches(['•', ' ']).to_string())
-        })
+        .filter_map(|item| completed_name(item).map(str::to_string))
         .collect();
     // When clangd leaves out that many good matches, some of ours could be
     // among them, and need no include.
@@ -538,6 +536,37 @@ pub fn add_completions(answer: &mut Value, prefix: &str, items: Vec<Value>, is_c
     }
     is_incomplete |= is_cut_short;
     answer["result"] = json!({ "isIncomplete": is_incomplete, "items": listed });
+}
+
+fn completed_name(item: &Value) -> Option<&str> {
+    let name = item.get("filterText").or_else(|| item.get("label"))?;
+    Some(name.as_str()?.trim_start_matches(['•', ' ']))
+}
+
+/// clangd includes whichever header it saw a class in, even if that one only
+/// forward declares it. `ours` include the header with the definition.
+fn include_definition(item: &mut Value, ours: &[Value]) {
+    let adds_include = item
+        .get("additionalTextEdits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|edit| edit.get("newText")?.as_str())
+        .any(|text| text.trim_start().starts_with("#include"));
+    // A class, struct or enum: a constructor or function can share the name.
+    let is_type = matches!(item.get("kind").and_then(Value::as_u64), Some(7 | 13 | 22));
+    if !adds_include || !is_type {
+        return;
+    }
+    let mut same_name = ours
+        .iter()
+        .filter(|ours| ours.get("label").and_then(Value::as_str) == completed_name(item));
+    // With several to choose from, clangd's may be the right one.
+    if let (Some(ours), None) = (same_name.next(), same_name.next()) {
+        for key in ["additionalTextEdits", "detail", "labelDetails"] {
+            item[key] = ours[key].clone();
+        }
+    }
 }
 
 /// clangd offers `<algorithm>` for `min`, which is not what Unreal code wants.
@@ -791,5 +820,30 @@ mod tests {
                 { "label": "•min", "additionalTextEdits": [] },
             ] })
         );
+    }
+
+    #[test]
+    fn includes_the_definition_instead_of_a_forward_declaration() {
+        let include = |path: &str| json!([{ "newText": format!("#include \"{path}\"\n") }]);
+        let ours = json!({
+            "label": "AMode", "detail": "Includes \"Mode.h\"", "additionalTextEdits": include("Mode.h"),
+        });
+        let theirs = |kind: u32| {
+            json!({
+                "label": " AMode", "filterText": "AMode", "kind": kind,
+                "additionalTextEdits": include("Game.h"),
+            })
+        };
+        let complete = |kind: u32, ours: Vec<Value>| {
+            let mut answer =
+                json!({ "result": { "isIncomplete": false, "items": [theirs(kind)] } });
+            add_completions(&mut answer, "AMo", ours, false);
+            let items = answer["result"]["items"].as_array().unwrap().clone();
+            assert_eq!(items.len(), 1);
+            items[0]["additionalTextEdits"].clone()
+        };
+        assert_eq!(complete(7, vec![ours.clone()]), include("Mode.h"));
+        assert_eq!(complete(3, vec![ours.clone()]), include("Game.h"));
+        assert_eq!(complete(7, vec![ours.clone(), ours]), include("Game.h"));
     }
 }
