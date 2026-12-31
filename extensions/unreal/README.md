@@ -140,8 +140,12 @@ Reading text has limits:
 - Rename changes every use it is sure of, and says how many it left. Overloads
   with the same name are renamed together. It refuses, and changes nothing, for
   names declared in the engine or while the index is not ready.
-- Completion and clangd's quick fix for a missing `#include` only know classes
-  from headers that your open files already include.
+- Completion adds types that your file does not include yet, but not functions
+  or types inside a namespace. The quick fix covers those too.
+
+The index also adds missing includes. Completing a class adds its header, and
+errors about an unknown or incomplete type offer to include it. Private headers
+of other modules are never offered.
 
 `wu-unreal index path/to/Game.uproject` builds the index and prints its size and
 time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or

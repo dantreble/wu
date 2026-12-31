@@ -36,6 +36,11 @@ const LARGEST_FILE: u64 = 32 * 1024 * 1024;
 /// the changes in memory.
 const LARGEST_OVERLAY: usize = 1000;
 
+/// The letters Unreal puts before the names of types.
+const TYPE_LETTERS: &[u8] = b"AEFISTU";
+/// Whether a type letter was left out, then the name's length, then the name.
+type TypeMatch = (bool, usize, String);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub path: Arc<str>,
@@ -287,6 +292,79 @@ impl Index {
         }
         found.sort_by_key(|(score, _)| -score);
         found.truncate(limit);
+        found
+    }
+
+    /// Types outside any class or namespace whose name starts with `prefix` in
+    /// any case, with or without Unreal's type letter. Names are sorted, so this
+    /// reads few of them and can run on every key press.
+    fn types_starting_with(&self, prefix: &str) -> Vec<(TypeMatch, Found)> {
+        let mut starts = HashSet::new();
+        let Some((first, second)) = prefix
+            .as_bytes()
+            .split_first()
+            .and_then(|(first, rest)| Some((*first, *rest.first()?)))
+        else {
+            return Vec::new();
+        };
+        for second in [second.to_ascii_lowercase(), second.to_ascii_uppercase()] {
+            for first in [first.to_ascii_lowercase(), first.to_ascii_uppercase()] {
+                starts.insert(vec![first, second]);
+            }
+            for letter in TYPE_LETTERS {
+                starts.insert(vec![*letter, first.to_ascii_uppercase(), second]);
+            }
+        }
+        let matches = |name: &str| {
+            let starts_with = |name: Option<&[u8]>| {
+                name.is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+            };
+            let bytes = name.as_bytes();
+            if starts_with(bytes.get(..prefix.len())) {
+                Some(false)
+            } else if TYPE_LETTERS.contains(&bytes[0])
+                && starts_with(bytes.get(1..prefix.len() + 1))
+            {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        let mut found = Vec::new();
+        for (segment, replaced) in self.segments() {
+            let mut names: Vec<usize> = starts
+                .iter()
+                .flat_map(|start| segment.names_starting_with(start))
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            for index in names {
+                let name = segment.name(index);
+                let Some(has_letter) = matches(name) else {
+                    continue;
+                };
+                for symbol in segment.symbols_of_name(index) {
+                    let file = segment.symbol_file(symbol);
+                    if !segment.symbol_kind(symbol).is_type()
+                        || replaced.is_some_and(|replaced| replaced.contains(&file))
+                    {
+                        continue;
+                    }
+                    let symbol = segment.symbol(symbol);
+                    let is_defined = symbol.kind == scanner::SymbolKind::Alias
+                        || symbol.flags & scanner::DEFINITION != 0;
+                    if symbol.container.is_empty() && is_defined {
+                        found.push((
+                            (has_letter, name.len(), name.to_string()),
+                            Found {
+                                path: segment.path(file).into(),
+                                symbol,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         found
     }
 
@@ -661,6 +739,22 @@ impl CodeIndex {
             .iter()
             .flat_map(|index| index.files_mentioning(identifier))
             .collect()
+    }
+
+    /// The shortest `limit` matches, and whether there are more.
+    pub fn types_starting_with(&self, prefix: &str, limit: usize) -> (Vec<Found>, bool) {
+        let mut found: Vec<(TypeMatch, Found)> = self
+            .indexes
+            .iter()
+            .flat_map(|index| index.types_starting_with(prefix))
+            .collect();
+        found.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let is_cut_short = found.len() > limit;
+        found.truncate(limit);
+        (
+            found.into_iter().map(|(_, found)| found).collect(),
+            is_cut_short,
+        )
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<Found> {

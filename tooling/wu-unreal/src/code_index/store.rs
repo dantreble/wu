@@ -389,6 +389,17 @@ impl Segment {
         self.string(self.number(self.start(Section::Names) + index * NAME_RECORD))
     }
 
+    /// The names whose first bytes are `start`, as a range of indexes.
+    pub fn names_starting_with(&self, start: &[u8]) -> std::ops::Range<usize> {
+        let count = self.name_count();
+        let head = |index: usize| {
+            let name = self.name(index).as_bytes();
+            &name[..name.len().min(start.len())]
+        };
+        let first = partition_point(count, |index| head(index) < start);
+        first..partition_point(count, |index| head(index) <= start)
+    }
+
     /// The range of symbols that have the name at `index`.
     pub fn symbols_of_name(&self, index: usize) -> std::ops::Range<usize> {
         let first = |index: usize| {
