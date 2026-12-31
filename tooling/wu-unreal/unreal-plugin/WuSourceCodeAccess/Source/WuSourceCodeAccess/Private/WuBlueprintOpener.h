@@ -1,6 +1,8 @@
 #pragma once
 
+#include "Containers/Ticker.h"
 #include "CoreMinimal.h"
+#include "Misc/EngineVersionComparison.h"
 
 /**
  * Opens the Blueprints that are picked in Wu's search results. `wu-unreal`
@@ -14,7 +16,12 @@ public:
 	void Shutdown();
 
 private:
+#if UE_VERSION_OLDER_THAN(5, 0, 0)
 	FDelegateHandle Ticker;
+#else
+	FTSTicker::FDelegateHandle Ticker;
+#endif
+	bool bStarted = false;
 
 	bool Tick(float DeltaTime);
 

@@ -33,14 +33,17 @@ void FWuBlueprintOpener::Startup()
 	}
 	FFileHelper::SaveStringToFile(FString::FromInt(FPlatformProcess::GetCurrentProcessId()), *ProcessIdFile());
 	Ticker = FWuTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FWuBlueprintOpener::Tick), 0.25f);
+	bStarted = true;
 }
 
 void FWuBlueprintOpener::Shutdown()
 {
-	if (!Ticker.IsValid())
+	// The ticker can't tell: Unreal clears its tickers before it unloads plugins.
+	if (!bStarted)
 	{
 		return;
 	}
+	bStarted = false;
 #if UE_VERSION_OLDER_THAN(5, 0, 0)
 	FWuTicker::GetCoreTicker().RemoveTicker(Ticker);
 #else
