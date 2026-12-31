@@ -1041,6 +1041,35 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_function_a_property_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = "class UGun : public UObject {\n\
+            UPROPERTY(ReplicatedUsing = OnRep_Ammo) int32 Ammo;\n\
+            UFUNCTION() void OnRep_Ammo();\n};\n\
+            class UOther { UFUNCTION() void OnRep_Ammo(); };";
+        let header = directory.path().join("Gun.h");
+        fs::write(&header, source).unwrap();
+        let mut index = Index::open(
+            vec![directory.path().to_path_buf()],
+            directory.path().join("index"),
+            "test".into(),
+        );
+        refresh(&mut index);
+        let index = CodeIndex {
+            indexes: vec![index],
+        };
+        let document = Document::new(normalize(&header).as_str().into(), source.into());
+        let token = document.token_at(source.find("OnRep").unwrap()).unwrap();
+        let found = index.references(&document, token);
+        let lines: Vec<_> = found
+            .iter()
+            .filter(|found| found.is_certain)
+            .map(|found| found.line)
+            .collect();
+        assert_eq!(lines, [1, 2]);
+    }
+
+    #[test]
     fn leaves_out_generated_files_that_change() {
         let directory = tempfile::tempdir().unwrap();
         let mut code = fixture(directory.path());
