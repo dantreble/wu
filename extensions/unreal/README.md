@@ -137,6 +137,8 @@ Reading text has limits:
 - Before clangd is ready, a call to an overloaded function can list every
   overload that takes that many arguments.
 - Names built inside your own multi-line macros are not found.
+- Completion and clangd's quick fix for a missing `#include` only know classes
+  from headers that your open files already include.
 
 `wu-unreal index path/to/Game.uproject` builds the index and prints its size and
 time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or
