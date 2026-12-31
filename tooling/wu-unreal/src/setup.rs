@@ -3,6 +3,7 @@
 //! Writes the project model Wu needs: `.wu/tasks.json`, `.wu/debug.json`,
 //! `.wu/settings.json`, `.wu/unreal.json`, `.clangd` and `compile_commands.json`.
 
+use crate::clangd_proxy;
 use crate::engine::{Engine, Platform};
 use crate::engine_database::{CommandTemplate, copy_response_files, engine_entries};
 use crate::engine_index;
@@ -53,6 +54,10 @@ const DEBUGGER_SCRIPT: &str = ".wu/debugger/unreal_debugger.py";
 const HELD_BACK_MESSAGE: &str =
     "clangd indexes your project first; Wu adds the engine when that is done";
 
+const NO_CLANGD_MESSAGE: &str = "This project uses clangd's slower index, because clangd is not \
+     installed yet. Wu downloads it when you open a C++ file; after that, run \
+     `wu-unreal setup --indexer wu`";
+
 pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result<()> {
     let wu_dir = project.dir.join(".wu");
     fs::create_dir_all(&wu_dir).with_context(|| format!("creating {}", wu_dir.display()))?;
@@ -69,8 +74,9 @@ pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result
         debug_scenarios(project, engine, options.platform),
     )?;
     let settings = wu_dir.join("settings.json");
-    if let Some(indexer) = options.indexer {
-        choose_indexer(&settings, indexer, &project_settings(engine))?;
+    let has_clangd = clangd_proxy::find_clangd().is_some();
+    if !choose_indexer(&settings, options.indexer, engine, has_clangd)? {
+        log(options, NO_CLANGD_MESSAGE);
     }
     merge_settings(&settings, &project_settings(engine))?;
     write_clangd_config(&project.dir)?;
@@ -120,7 +126,7 @@ fn update_compile_database(
             skip_background_index(&clangd_user_config()?, &engine.root)?;
         }
         log(options, "compile_commands.json is up to date");
-        if engine_index::add_engine_when_ready(&project.dir)? {
+        if engine_index::add_engine_when_ready(&project.dir)? && !uses_own_index(project) {
             log(options, HELD_BACK_MESSAGE);
         }
         return Ok(());
@@ -224,7 +230,7 @@ fn update_compile_database(
             entries.len()
         ),
     );
-    if engine_index::write_database(&project.dir, entries, merged)? {
+    if engine_index::write_database(&project.dir, entries, merged)? && !uses_own_index(project) {
         log(options, HELD_BACK_MESSAGE);
     }
     fs::write(&scope_file, scope_marker)?;
@@ -921,34 +927,15 @@ pub fn merge_settings(path: &Path, ours: &Value) -> Result<()> {
     write_json(path, &settings)
 }
 
-/// Replaces how the project starts clangd, which `merge_settings` would keep.
-fn choose_indexer(path: &Path, indexer: Indexer, defaults: &Value) -> Result<()> {
-    let binary = match indexer {
-        Indexer::Clangd => defaults
-            .pointer("/lsp/clangd/binary")
-            .cloned()
-            .unwrap_or_default(),
-        Indexer::Wu => {
-            if crate::clangd_proxy::find_clangd().is_none() {
-                bail!(
-                    "wu's indexer still uses clangd for open files, and there is none on this PC. \
-                     Open a C++ file in Wu once so that it downloads clangd, then run this again"
-                );
-            }
-            json!({
-                "path": path_string(&std::env::current_exe()?),
-                "arguments": [
-                    "clangd",
-                    "--",
-                    "--compile-commands-dir=.",
-                    "--background-index=0",
-                    // Unused, but setup would add it back.
-                    "--background-index-priority=normal",
-                    "-j=6",
-                ],
-            })
-        }
-    };
+/// Sets how the project starts clangd, which decides the indexer. Without a
+/// `choice`, a project that was never set up gets wu's indexer and others keep
+/// theirs. Returns false when a new project cannot have wu's.
+fn choose_indexer(
+    path: &Path,
+    choice: Option<Indexer>,
+    engine: &Engine,
+    has_clangd: bool,
+) -> Result<bool> {
     let mut settings = match fs::read_to_string(path) {
         Ok(contents) if !contents.trim().is_empty() => {
             serde_json_lenient::from_str::<Value>(&contents)
@@ -963,8 +950,72 @@ fn choose_indexer(path: &Path, indexer: Indexer, defaults: &Value) -> Result<()>
     else {
         bail!("{} has no usable lsp.clangd section", path.display());
     };
+    let program = path_string(&std::env::current_exe()?);
+    let engine_root = path_string(&engine.root);
+    let binary = match (choice, clangd.get_mut("binary")) {
+        (Some(Indexer::Clangd), _) => project_settings(engine)
+            .pointer("/lsp/clangd/binary")
+            .cloned()
+            .unwrap_or_default(),
+        (None, Some(binary)) => {
+            let Some(arguments) = own_index_arguments(binary) else {
+                return Ok(true);
+            };
+            // The helper or the engine may have moved since.
+            if let Some(position) = arguments.iter().position(|argument| argument == "--engine")
+                && let Some(root) = arguments.get_mut(position + 1)
+            {
+                *root = json!(engine_root);
+            }
+            binary["path"] = json!(program);
+            binary.clone()
+        }
+        (Some(Indexer::Wu), _) if !has_clangd => bail!(
+            "wu's indexer still uses clangd for open files, and there is none on this PC. \
+             Open a C++ file in Wu once so that it downloads clangd, then run this again"
+        ),
+        (None, None) if !has_clangd => return Ok(false),
+        (Some(Indexer::Wu) | None, _) => json!({
+            "path": program,
+            "arguments": [
+                "clangd",
+                "--engine",
+                engine_root,
+                "--",
+                "--compile-commands-dir=.",
+                "--background-index=0",
+                // Unused, but setup would add it back.
+                "--background-index-priority=normal",
+                "-j=6",
+            ],
+        }),
+    };
     clangd.insert("binary".into(), binary);
-    write_json(path, &settings)
+    write_json(path, &settings)?;
+    Ok(true)
+}
+
+fn uses_own_index(project: &Project) -> bool {
+    fs::read_to_string(project.dir.join(".wu/settings.json"))
+        .ok()
+        .and_then(|contents| serde_json_lenient::from_str::<Value>(&contents).ok())
+        .and_then(|mut settings| {
+            own_index_arguments(settings.pointer_mut("/lsp/clangd/binary")?).map(|_| ())
+        })
+        .is_some()
+}
+
+/// The arguments in a `binary` setting that starts `wu-unreal clangd`.
+fn own_index_arguments(binary: &mut Value) -> Option<&mut Vec<Value>> {
+    let program = binary.get("path")?.as_str()?;
+    let name = program.rsplit(['/', '\\']).next()?;
+    if !name.starts_with("wu-unreal") && !name.starts_with("wu_unreal") {
+        return None;
+    }
+    binary
+        .get_mut("arguments")?
+        .as_array_mut()
+        .filter(|arguments| arguments.first().is_some_and(|first| first == "clangd"))
 }
 
 fn fill_missing(target: &mut Value, source: &Value) {
@@ -1049,6 +1100,14 @@ mod tests {
         (dir, project, engine)
     }
 
+    fn clangd_binary(path: &Path) -> Value {
+        let settings: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        settings
+            .pointer("/lsp/clangd/binary")
+            .cloned()
+            .unwrap_or_default()
+    }
+
     #[test]
     fn switches_indexers_and_keeps_other_settings() {
         let (dir, _, engine) = fixture();
@@ -1059,26 +1118,58 @@ mod tests {
             r#"{"tab_size": 3, "lsp": {"clangd": {"settings": 1}}}"#,
         )
         .unwrap();
-        // Whether this PC has clangd decides if it can be switched on.
-        if choose_indexer(&path, Indexer::Wu, &defaults).is_ok() {
-            merge_settings(&path, &defaults).unwrap();
-            let settings: Value =
-                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-            let arguments = settings
-                .pointer("/lsp/clangd/binary/arguments")
-                .and_then(Value::as_array)
-                .unwrap();
-            assert_eq!(arguments[0], "clangd");
-            assert_eq!(arguments.len(), 6, "{arguments:?}");
-        }
-        choose_indexer(&path, Indexer::Clangd, &defaults).unwrap();
-        let settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(choose_indexer(&path, Some(Indexer::Wu), &engine, false).is_err());
+        choose_indexer(&path, Some(Indexer::Wu), &engine, true).unwrap();
+        merge_settings(&path, &defaults).unwrap();
+        let binary = clangd_binary(&path);
+        let arguments = binary["arguments"].as_array().unwrap();
+        assert_eq!(arguments[0], "clangd");
+        assert_eq!(arguments.len(), 8, "{arguments:?}");
+
+        choose_indexer(&path, Some(Indexer::Clangd), &engine, true).unwrap();
         assert_eq!(
-            settings.pointer("/lsp/clangd/binary"),
+            Some(&clangd_binary(&path)),
             defaults.pointer("/lsp/clangd/binary")
         );
+        // Set up before, so it stays on clangd's.
+        assert!(choose_indexer(&path, None, &engine, true).unwrap());
+        assert_eq!(
+            Some(&clangd_binary(&path)),
+            defaults.pointer("/lsp/clangd/binary")
+        );
+        let settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(settings["tab_size"], 3);
         assert_eq!(settings.pointer("/lsp/clangd/settings"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn new_projects_use_the_wu_indexer() {
+        let (dir, _, engine) = fixture();
+        let path = dir.path().join("settings.json");
+        assert!(!choose_indexer(&path, None, &engine, false).unwrap());
+        assert!(!path.exists());
+        assert!(choose_indexer(&path, None, &engine, true).unwrap());
+        assert_eq!(clangd_binary(&path)["arguments"][0], "clangd");
+
+        // A later setup follows a moved engine and helper, and keeps edits.
+        let moved = r#"{"lsp": {"clangd": {"binary": {
+            "path": "C:\\Old\\wu-unreal.exe",
+            "arguments": ["clangd", "--engine", "C:/Old", "--", "-j=2"]
+        }}}}"#;
+        fs::write(&path, moved).unwrap();
+        assert!(choose_indexer(&path, None, &engine, true).unwrap());
+        let binary = clangd_binary(&path);
+        assert_ne!(binary["path"], "C:\\Old\\wu-unreal.exe");
+        assert_eq!(
+            binary["arguments"],
+            json!([
+                "clangd",
+                "--engine",
+                path_string(&engine.root),
+                "--",
+                "-j=2"
+            ])
+        );
     }
 
     #[test]

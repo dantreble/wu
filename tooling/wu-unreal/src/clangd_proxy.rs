@@ -33,6 +33,9 @@ pub struct ClangdArgs {
     /// The clangd to run. Defaults to the one on PATH, then the one wu downloaded.
     #[arg(long)]
     clangd: Option<PathBuf>,
+    /// Engine root. Overrides EngineAssociation.
+    #[arg(long)]
+    engine: Option<PathBuf>,
     /// Index these folders instead of the project here and its engine.
     #[arg(long, value_name = "FOLDER")]
     folder: Vec<PathBuf>,
@@ -119,7 +122,9 @@ pub fn run(args: ClangdArgs) -> Result<()> {
             loop {
                 match read_body(&mut reader) {
                     Ok(Some(body)) => {
-                        if let Err(error) = proxy.from_client(body, &args.folder) {
+                        if let Err(error) =
+                            proxy.from_client(body, args.engine.as_deref(), &args.folder)
+                        {
                             eprintln!("wu-unreal: {error:#}");
                         }
                     }
@@ -167,7 +172,12 @@ impl Proxy {
         write_body(&mut *lock(&self.client), &body)
     }
 
-    fn from_client(self: &Arc<Self>, body: Vec<u8>, folders: &[PathBuf]) -> Result<()> {
+    fn from_client(
+        self: &Arc<Self>,
+        body: Vec<u8>,
+        engine: Option<&Path>,
+        folders: &[PathBuf],
+    ) -> Result<()> {
         let envelope: Envelope = serde_json::from_slice(&body)?;
         let Some(method) = envelope.method else {
             let is_ours = matches!(
@@ -185,9 +195,10 @@ impl Proxy {
                 self.send_to_clangd(&body)?;
                 self.watch_files()?;
                 let proxy = self.clone();
+                let engine = engine.map(Path::to_path_buf);
                 let folders = folders.to_vec();
                 std::thread::spawn(move || {
-                    if let Err(error) = proxy.load_index(&folders) {
+                    if let Err(error) = proxy.load_index(engine.as_deref(), &folders) {
                         eprintln!("wu-unreal: indexing: {error:#}");
                     }
                     proxy.is_index_ready.store(true, Ordering::Release);
@@ -260,8 +271,8 @@ impl Proxy {
         }))
     }
 
-    fn load_index(&self, folders: &[PathBuf]) -> Result<()> {
-        let index = index_command::open_for(Path::new("."), None, folders)?;
+    fn load_index(&self, engine: Option<&Path>, folders: &[PathBuf]) -> Result<()> {
+        let index = index_command::open_for(Path::new("."), engine, folders)?;
         let refreshes: Vec<_> = index
             .indexes
             .iter()

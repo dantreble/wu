@@ -57,6 +57,9 @@ up `compile_commands.json` when it lands. Later opens skip the database when no
 
 ### What clangd indexes
 
+This is about clangd's own index, which new projects do not use. The compile
+database still decides which files clangd can check when you open them.
+
 `--index` picks which `.cpp` files go into the compile database clangd
 indexes. Engine headers are always indexed through your includes, so
 go-to-declaration into the engine works with every scope.
@@ -108,11 +111,16 @@ no second index in memory. That setting needs a Wu built from this fork.
 
 ### wu's own index
 
-`wu-unreal setup path/to/Game.uproject --indexer wu` replaces clangd's
-background index with one that reads the code as text, as Rider does, instead of
-compiling every file. clangd still runs, but only compiles the files you open:
-it provides their errors and completion. Restart clangd or reopen the project
-after switching. `--indexer clangd` switches back.
+New projects use wu's own index instead of clangd's background index. It reads
+the code as text, as Rider does, instead of compiling every file. clangd still
+runs, but only compiles the files you open: it provides their errors and
+completion.
+
+`wu-unreal setup path/to/Game.uproject --indexer clangd` switches a project to
+clangd's index, and `--indexer wu` switches it back. Later setups keep the
+choice. Reopen the project after switching. wu's index needs clangd installed: if
+it is not when you set up a project, setup says so and uses clangd's index until
+you switch.
 
 The index covers every header and `.cpp` file in your project and the engine,
 except `ThirdParty` folders, whatever the `--index` scope. It answers symbol

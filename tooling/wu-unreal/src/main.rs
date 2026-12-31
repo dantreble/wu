@@ -51,7 +51,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t)]
         index: IndexScope,
         /// Switch what indexes the code: `wu` reads it as text in seconds,
-        /// `clangd` compiles every file. Kept until changed.
+        /// `clangd` compiles every file. New projects use `wu`; others keep
+        /// theirs until changed.
         #[arg(long, value_enum)]
         indexer: Option<setup::Indexer>,
         /// Also open the engine folder in the window. Needs a Wu with
@@ -72,7 +73,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t)]
         index: IndexScope,
         /// Switch what indexes the code: `wu` reads it as text in seconds,
-        /// `clangd` compiles every file. Kept until changed.
+        /// `clangd` compiles every file. New projects use `wu`; others keep
+        /// theirs until changed.
         #[arg(long, value_enum)]
         indexer: Option<setup::Indexer>,
         #[arg(long, short)]

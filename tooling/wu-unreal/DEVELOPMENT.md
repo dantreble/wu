@@ -81,7 +81,7 @@ this work.
 
 - **Indexing the engine for the first time is slow.** The index is not shared
   between projects or PCs. `--index project` skips engine `.cpp` files.
-  `--indexer wu` avoids it, but has not been tried on a whole engine yet.
+  This only affects projects on clangd's index (`--indexer clangd`).
 - **Coming forward can fail and stay failed.** If Windows refuses once,
   `SetActiveWindow` still marks Wu as active, so `is_window_active()` is wrong and
   later stops skip the request. Calling `activate_window` on every stop, and
