@@ -6,6 +6,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 - Fix Cmd+Delete not discarding a file diff in the git panel.
 - Reduce redraws in the agent chat.
+- Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.
 
 ## 1.7.0 - 2026-12-06
 
