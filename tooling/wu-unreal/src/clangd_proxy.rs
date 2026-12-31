@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -22,6 +23,7 @@ use url::Url;
 /// How long clangd may take to improve on an answer the index already has. It
 /// can need a minute to compile a file that was just opened.
 const CLANGD_PATIENCE: Duration = Duration::from_millis(400);
+const INDEX_POLL: Duration = Duration::from_millis(10);
 const SYMBOL_LIMIT: usize = 200;
 const WATCH_REGISTRATION: &str = "wu-unreal/watch";
 const PROGRESS_REQUEST: &str = "wu-unreal/progress";
@@ -68,6 +70,8 @@ struct Envelope {
 struct Proxy {
     /// `None` until a saved or new index can answer.
     index: RwLock<Option<CodeIndex>>,
+    /// Set once the index has something to answer with, or failed to load.
+    is_index_ready: AtomicBool,
     documents: Mutex<HashMap<String, Arc<String>>>,
     /// Files whose contents the index has not seen.
     changed: Mutex<HashSet<String>>,
@@ -96,6 +100,7 @@ pub fn run(args: ClangdArgs) -> Result<()> {
     let clangd_output = child.stdout.take().context("no pipe from clangd")?;
     let proxy = Arc::new(Proxy {
         index: RwLock::new(None),
+        is_index_ready: AtomicBool::new(false),
         documents: Mutex::default(),
         changed: Mutex::default(),
         client: Mutex::new(BufWriter::new(std::io::stdout())),
@@ -181,6 +186,7 @@ impl Proxy {
                     if let Err(error) = proxy.load_index(&folders) {
                         eprintln!("wu-unreal: indexing: {error:#}");
                     }
+                    proxy.is_index_ready.store(true, Ordering::Release);
                 });
                 Ok(())
             }
@@ -259,7 +265,12 @@ impl Proxy {
             .collect();
         let write = || self.index.write().unwrap_or_else(PoisonError::into_inner);
         // The saved version can answer while changes are looked for.
+        let has_saved = index
+            .indexes
+            .iter()
+            .all(|index| index.statistics().files > 0);
         *write() = Some(index);
+        self.is_index_ready.store(has_saved, Ordering::Release);
 
         self.send_to_client(&json!({
             "jsonrpc": "2.0",
@@ -374,6 +385,32 @@ impl Proxy {
         guard.as_ref().map(query)
     }
 
+    /// Waits until the index can answer, which clangd can take many seconds to
+    /// do for a file that was just opened. Returns clangd's answer if it came
+    /// first.
+    fn wait_for_index(&self, clangd: &mpsc::Receiver<Value>, stop_early: bool) -> Option<Value> {
+        let mut answer = None;
+        while !self.is_index_ready.load(Ordering::Acquire) {
+            if answer.is_some() {
+                std::thread::sleep(INDEX_POLL);
+                continue;
+            }
+            answer = match clangd.recv_timeout(INDEX_POLL) {
+                Ok(answer) => Some(answer),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let has_locations = answer
+                .as_ref()
+                .and_then(|answer| answer.get("result")?.as_array())
+                .is_some_and(|locations| !locations.is_empty());
+            if stop_early && has_locations {
+                break;
+            }
+        }
+        answer
+    }
+
     fn answer(
         &self,
         method: &str,
@@ -381,6 +418,22 @@ impl Proxy {
         id: &Value,
         clangd: &mpsc::Receiver<Value>,
     ) -> Option<Value> {
+        let position = self.position(params);
+        // Other answers from clangd only cover the open files.
+        let is_definition = method == "textDocument/definition";
+        let early = self.wait_for_index(clangd, is_definition);
+        let (sender, answered) = mpsc::channel();
+        let clangd = match early {
+            Some(answer) => {
+                if is_definition && !self.is_index_ready.load(Ordering::Acquire) {
+                    return Some(answer);
+                }
+                sender.send(answer).ok();
+                &answered
+            }
+            None => clangd,
+        };
+
         if method == "workspace/symbol" {
             let query = params.get("query").and_then(Value::as_str).unwrap_or("");
             let found = self
@@ -395,7 +448,6 @@ impl Proxy {
             );
         }
 
-        let position = self.position(params);
         let Some((path, text, offset)) = position else {
             return clangd.recv().ok();
         };
