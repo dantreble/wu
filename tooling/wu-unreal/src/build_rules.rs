@@ -262,7 +262,7 @@ pub fn add_dependency(
 
 /// Adds to the `{ … }` or `[ … ]` of an `AddRange`, in the style it has.
 fn add_to_list(source: &Source, statement: &Statement, module: &str) -> Option<String> {
-    let range = statement.first..statement.last;
+    let mut range = statement.first..statement.last;
     let open = range
         .clone()
         .skip(4)
@@ -276,7 +276,7 @@ fn add_to_list(source: &Source, statement: &Statement, module: &str) -> Option<S
             }
         })?;
     let close = matching_bracket(&source.tokens, open);
-    if close >= statement.last || range.clone().any(|index| source.is(index, b'#')) {
+    if close >= statement.last || range.any(|index| source.is(index, b'#')) {
         return None;
     }
     let is_closed_on = |index: usize| source.tokens[index].line == source.tokens[close].line;

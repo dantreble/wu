@@ -37,6 +37,8 @@ const DEFINITION_PATIENCE: Duration = Duration::from_secs(5);
 const NAMED_ELSEWHERE: &[&str] = &["auto", "decltype", "final", "operator", "override", "this"];
 /// How long wu may take to apply an edit.
 const CLIENT_PATIENCE: Duration = Duration::from_secs(10);
+/// clangd looks at its compile database again only this long after the last time.
+const CLANGD_DATABASE_CACHE: Duration = Duration::from_millis(5500);
 const INDEX_POLL: Duration = Duration::from_millis(10);
 /// From the protocol: a valid request that could not be done.
 const REQUEST_FAILED: i32 = -32803;
@@ -1057,6 +1059,7 @@ impl Proxy {
                     .trim_start_matches("wu-unreal: ")
             );
         }
+        std::thread::sleep(CLANGD_DATABASE_CACHE);
         // clangd compiles the open files again, with their new commands, when
         // any of them is saved.
         let open: Option<String> = lock(&self.documents).keys().next().cloned();

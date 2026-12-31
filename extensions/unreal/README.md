@@ -147,6 +147,14 @@ The index also adds missing includes. Completing a class adds its header, and
 errors about an unknown or incomplete type offer to include it. Private headers
 of other modules are never offered.
 
+When the header is in a module your project does not depend on, the same fix adds
+the module to `Build.cs`: to the public list for code other modules can include,
+otherwise to the private one, and under `Target.bBuildEditor` for editor modules
+used by a runtime module. It enables the module's plugin in the `.uproject` or
+`.uplugin` if needed. These files are saved right away, so undo does not reach
+them. The compile database is then refreshed, and until that finishes the new
+include shows as not found. Only your project's own files are changed.
+
 `wu-unreal index path/to/Game.uproject` builds the index and prints its size and
 time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or
 `--references FILE:LINE:COLUMN` to ask it directly.
