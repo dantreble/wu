@@ -517,10 +517,7 @@ pub fn add_completions(answer: &mut Value, prefix: &str, items: Vec<Value>, is_c
     }
     let names: HashSet<String> = listed
         .iter()
-        .filter_map(|item| {
-            let name = item.get("filterText").or_else(|| item.get("label"))?;
-            Some(name.as_str()?.trim_start_matches(['•', ' ']).to_string())
-        })
+        .filter_map(|item| completed_name(item).map(str::to_string))
         .collect();
     // When clangd leaves out that many good matches, some of ours could be
     // among them, and need no include.
@@ -538,6 +535,68 @@ pub fn add_completions(answer: &mut Value, prefix: &str, items: Vec<Value>, is_c
     }
     is_incomplete |= is_cut_short;
     answer["result"] = json!({ "isIncomplete": is_incomplete, "items": listed });
+}
+
+fn completed_name(item: &Value) -> Option<&str> {
+    let name = item.get("filterText").or_else(|| item.get("label"))?;
+    Some(name.as_str()?.trim_start_matches(['•', ' ']))
+}
+
+/// clangd includes whichever header it saw a class in, even if that one only
+/// forward declares it. This includes the header with the definition instead.
+pub fn include_definitions(
+    index: &CodeIndex,
+    modules: &mut Modules,
+    document: &Document,
+    answer: &mut Value,
+) {
+    let items = match answer.get_mut("result") {
+        Some(Value::Array(items)) => items,
+        Some(Value::Object(list)) => match list.get_mut("items") {
+            Some(Value::Array(items)) => items,
+            _ => return,
+        },
+        _ => return,
+    };
+    let includes = Includes::of(document);
+    for item in items {
+        // A class, struct or enum: a constructor or function can share the name.
+        let is_type = matches!(item.get("kind").and_then(Value::as_u64), Some(7 | 13 | 22));
+        let adds_include = item
+            .get("additionalTextEdits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|edit| edit.get("newText")?.as_str())
+            .any(|text| text.trim_start().starts_with("#include"));
+        // The label has the namespace too, if there is one.
+        let name = item
+            .get("label")
+            .and_then(Value::as_str)
+            .map(|label| label.trim_start_matches(['•', ' ']));
+        let Some(name) = name.filter(|_| is_type && adds_include) else {
+            continue;
+        };
+        let mut candidates: Vec<Candidate> = index
+            .symbols_named(name)
+            .iter()
+            .filter(|found| found.symbol.container.is_empty() && declares_type(found))
+            .filter_map(|found| candidate(modules, document, found))
+            .collect();
+        candidates.sort_by(|left, right| left.include.cmp(&right.include));
+        candidates.dedup_by(|left, right| left.include == right.include);
+        // With several to choose from, clangd's may be the right one.
+        let [candidate] = candidates.as_slice() else {
+            continue;
+        };
+        item["additionalTextEdits"] = if includes.contains(&candidate.include) {
+            json!([])
+        } else {
+            json!([includes.insertion(document, &candidate.include)])
+        };
+        item["detail"] = json!(format!("Includes \"{}\"", candidate.include));
+        item["labelDetails"] = json!({ "description": candidate.include });
+    }
 }
 
 /// clangd offers `<algorithm>` for `min`, which is not what Unreal code wants.
@@ -791,5 +850,54 @@ mod tests {
                 { "label": "•min", "additionalTextEdits": [] },
             ] })
         );
+    }
+
+    #[test]
+    fn includes_the_definition_instead_of_a_forward_declaration() {
+        use crate::code_index::{Index, normalize};
+
+        let directory = tempfile::tempdir().unwrap();
+        let module = directory.path().join("Game");
+        std::fs::create_dir_all(module.join("Public")).unwrap();
+        for (name, text) in [
+            ("Game.Build.cs", ""),
+            ("Public/Mode.h", "class AMode {};"),
+            ("Public/Game.h", "class AMode;\nclass AGame {};"),
+            ("Public/One.h", "class ATwice {};"),
+            ("Public/Two.h", "class ATwice {};"),
+        ] {
+            std::fs::write(module.join(name), text).unwrap();
+        }
+        let mut index = Index::open(
+            vec![module.clone()],
+            directory.path().join("index"),
+            "test".into(),
+        );
+        let refreshed = index.start_refresh().run(false, &|_, _| {}).unwrap();
+        index.finish_refresh(refreshed).unwrap();
+        index.prepare().unwrap();
+        let index = CodeIndex {
+            indexes: vec![index],
+        };
+        let path = normalize(&module.join("Public/User.h"));
+        let document = Document::new(path.as_str().into(), "#pragma once\n".into());
+        let included = |label: &str, kind: u32| {
+            let mut answer = json!({ "result": { "items": [{
+                "label": label,
+                "kind": kind,
+                "additionalTextEdits": [{ "newText": "#include \"Game.h\"\n" }],
+            }] } });
+            include_definitions(&index, &mut Modules::default(), &document, &mut answer);
+            answer["result"]["items"][0]["additionalTextEdits"][0]["newText"]
+                .as_str()
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        assert_eq!(included("•AMode", 7), "#include \"Mode.h\"");
+        // A constructor, another scope's class, and one defined twice.
+        assert_eq!(included("•AMode", 4), "#include \"Game.h\"");
+        assert_eq!(included("•UE::AMode", 7), "#include \"Game.h\"");
+        assert_eq!(included("•ATwice", 7), "#include \"Game.h\"");
     }
 }
