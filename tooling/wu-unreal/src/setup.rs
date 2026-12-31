@@ -794,7 +794,7 @@ Diagnostics:
   MissingIncludes: None
 Completion:
   AllScopes: true
-  HeaderInsertion: Never
+  HeaderInsertion: IWYU
 Index:
   Background: Build
 ---

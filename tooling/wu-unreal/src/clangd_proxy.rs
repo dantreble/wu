@@ -8,6 +8,8 @@ use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
 use crate::index_command;
 use crate::lsp::{offset_at, read_body, write_body};
+use crate::missing_includes::{self, SHORTEST_COMPLETION};
+use crate::modules::Modules;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -90,6 +92,7 @@ struct Proxy {
     clangd: Mutex<ChildStdin>,
     /// Requests whose answer from clangd goes to a thread here first.
     waiting: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+    modules: Mutex<Modules>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -118,6 +121,7 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         client: Mutex::new(BufWriter::new(std::io::stdout())),
         clangd: Mutex::new(clangd_input),
         waiting: Mutex::default(),
+        modules: Mutex::default(),
     });
 
     std::thread::spawn({
@@ -232,6 +236,8 @@ impl Proxy {
             "textDocument/definition"
             | "textDocument/references"
             | "textDocument/implementation"
+            | "textDocument/completion"
+            | "textDocument/codeAction"
             | "workspace/symbol" => {
                 let message: Value = serde_json::from_slice(&body)?;
                 let id = envelope.id.context("a request without an id")?;
@@ -241,9 +247,12 @@ impl Proxy {
                 let proxy = self.clone();
                 std::thread::spawn(move || {
                     let params = message.get("params").unwrap_or(&Value::Null);
-                    let answer = proxy
-                        .answer(&method, params, &id, &receiver)
-                        .unwrap_or_else(|| json!({ "result": null }));
+                    let answer = match method.as_str() {
+                        "textDocument/completion" => proxy.complete(params, &receiver),
+                        "textDocument/codeAction" => proxy.code_actions(params, &receiver),
+                        _ => proxy.answer(&method, params, &id, &receiver),
+                    };
+                    let answer = answer.unwrap_or_else(|| json!({ "result": null }));
                     if let Err(error) = proxy.respond(&id, answer) {
                         eprintln!("wu-unreal: answering {method}: {error:#}");
                     }
@@ -602,6 +611,74 @@ impl Proxy {
                 Some(json!({ "result": own }))
             }
         }
+    }
+
+    /// clangd's completions, and types from headers this file does not include.
+    fn complete(&self, params: &Value, clangd: &mpsc::Receiver<Value>) -> Option<Value> {
+        let typed = self.is_index_ready.load(Ordering::Acquire).then(|| {
+            let (path, text, offset) = self.position(params)?;
+            let document = Document::new(path.into(), text.as_bytes().to_vec());
+            let typed = missing_includes::typed_name(&document, offset)?;
+            Some((document, typed))
+        });
+        let Some((document, typed)) = typed.flatten() else {
+            return clangd.recv().ok();
+        };
+        // clangd is still working on its answer meanwhile. The index is used as
+        // it is: this runs on every key press, too often to update it.
+        let (items, is_cut_short) = if typed.prefix.len() < SHORTEST_COMPLETION {
+            // Asks again for the next letter.
+            (Vec::new(), true)
+        } else {
+            let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+            index.as_ref().map_or_else(Default::default, |index| {
+                missing_includes::completions(index, &mut lock(&self.modules), &document, &typed)
+            })
+        };
+        let mut answer = clangd.recv().ok()?;
+        if answer.get("error").is_none() {
+            missing_includes::add_completions(&mut answer, &typed.prefix, items, is_cut_short);
+        }
+        Some(answer)
+    }
+
+    /// clangd's code actions, and includes for the names it does not know.
+    fn code_actions(&self, params: &Value, clangd: &mpsc::Receiver<Value>) -> Option<Value> {
+        let mut answer = clangd.recv().ok()?;
+        if let Some(fixes) = self.include_fixes(params) {
+            missing_includes::add_quick_fixes(&mut answer, fixes);
+        }
+        Some(answer)
+    }
+
+    fn include_fixes(&self, params: &Value) -> Option<Vec<Value>> {
+        let wants_fixes = params
+            .pointer("/context/only")
+            .and_then(Value::as_array)
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind == "quickfix"));
+        if !wants_fixes || !self.is_index_ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let diagnostics = params.pointer("/context/diagnostics")?.as_array()?;
+        if diagnostics.is_empty() {
+            return None;
+        }
+        let uri = params.pointer("/textDocument/uri")?.as_str()?;
+        let path = path_of(uri)?;
+        let text = lock(&self.documents).get(&path)?.clone();
+        let document = Document::new(path.into(), text.as_bytes().to_vec());
+        // Modules may have been added since the last time.
+        let mut modules = Modules::default();
+        let candidates = self.with_index(|index| {
+            missing_includes::candidates(index, &mut modules, &document, diagnostics)
+        })?;
+        *lock(&self.modules) = modules;
+        Some(missing_includes::quick_fixes(
+            &document,
+            uri,
+            &candidates,
+            diagnostics,
+        ))
     }
 
     /// Whether clangd's answer is the thing asked about. When it cannot find a

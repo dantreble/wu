@@ -9,6 +9,8 @@ mod index_command;
 mod index_scope;
 mod integration;
 mod lsp;
+mod missing_includes;
+mod modules;
 mod project;
 mod setup;
 mod specifiers;

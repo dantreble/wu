@@ -76,6 +76,15 @@ impl Document {
         }
     }
 
+    /// The tokens of preprocessor lines, without their `#`.
+    pub fn directives(&self) -> &[Token] {
+        &self.directives
+    }
+
+    pub fn is_directive(&self, index: usize) -> bool {
+        index >= self.tokens.len()
+    }
+
     fn text(&self, index: usize) -> &str {
         self.token(index)
             .map_or("", |token| token.text(&self.source))

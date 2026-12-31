@@ -137,8 +137,12 @@ Reading text has limits:
 - Before clangd is ready, a call to an overloaded function can list every
   overload that takes that many arguments.
 - Names built inside your own multi-line macros are not found.
-- Completion and clangd's quick fix for a missing `#include` only know classes
-  from headers that your open files already include.
+- Completion adds types that your file does not include yet, but not functions
+  or types inside a namespace. The quick fix covers those too.
+
+The index also adds missing includes. Completing a class adds its header, and
+errors about an unknown or incomplete type offer to include it. Private headers
+of other modules are never offered.
 
 `wu-unreal index path/to/Game.uproject` builds the index and prints its size and
 time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or
