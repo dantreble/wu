@@ -29,6 +29,18 @@ pub struct SetupOptions {
     /// Which translation units go into the compile database clangd indexes.
     pub index_scope: IndexScope,
     pub quiet: bool,
+    /// Changes the project's indexer, or keeps it when `None`.
+    pub indexer: Option<Indexer>,
+}
+
+/// What answers questions about code outside the open files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Indexer {
+    /// wu's own index, which reads the code as text. clangd still compiles the
+    /// files you open.
+    Wu,
+    /// clangd's, which compiles every file.
+    Clangd,
 }
 
 /// UnrealBuildTool's full output and the module graph live here; the
@@ -56,7 +68,11 @@ pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result
         &wu_dir.join("debug.json"),
         debug_scenarios(project, engine, options.platform),
     )?;
-    merge_settings(&wu_dir.join("settings.json"), &project_settings(engine))?;
+    let settings = wu_dir.join("settings.json");
+    if let Some(indexer) = options.indexer {
+        choose_indexer(&settings, indexer, &project_settings(engine))?;
+    }
+    merge_settings(&settings, &project_settings(engine))?;
     write_clangd_config(&project.dir)?;
     log(
         options,
@@ -905,6 +921,52 @@ pub fn merge_settings(path: &Path, ours: &Value) -> Result<()> {
     write_json(path, &settings)
 }
 
+/// Replaces how the project starts clangd, which `merge_settings` would keep.
+fn choose_indexer(path: &Path, indexer: Indexer, defaults: &Value) -> Result<()> {
+    let binary = match indexer {
+        Indexer::Clangd => defaults
+            .pointer("/lsp/clangd/binary")
+            .cloned()
+            .unwrap_or_default(),
+        Indexer::Wu => {
+            if crate::clangd_proxy::find_clangd().is_none() {
+                bail!(
+                    "wu's indexer still uses clangd for open files, and there is none on this PC. \
+                     Open a C++ file in Wu once so that it downloads clangd, then run this again"
+                );
+            }
+            json!({
+                "path": path_string(&std::env::current_exe()?),
+                "arguments": [
+                    "clangd",
+                    "--",
+                    "--compile-commands-dir=.",
+                    "--background-index=0",
+                    // Unused, but setup would add it back.
+                    "--background-index-priority=normal",
+                    "-j=6",
+                ],
+            })
+        }
+    };
+    let mut settings = match fs::read_to_string(path) {
+        Ok(contents) if !contents.trim().is_empty() => {
+            serde_json_lenient::from_str::<Value>(&contents)
+                .with_context(|| format!("parsing {}", path.display()))?
+        }
+        _ => Value::Object(Map::new()),
+    };
+    fill_missing(&mut settings, &json!({ "lsp": { "clangd": {} } }));
+    let Some(clangd) = settings
+        .pointer_mut("/lsp/clangd")
+        .and_then(Value::as_object_mut)
+    else {
+        bail!("{} has no usable lsp.clangd section", path.display());
+    };
+    clangd.insert("binary".into(), binary);
+    write_json(path, &settings)
+}
+
 fn fill_missing(target: &mut Value, source: &Value) {
     match (target, source) {
         (Value::Object(target), Value::Object(source)) => {
@@ -985,6 +1047,38 @@ mod tests {
         let project = Project::locate(&project_dir).unwrap();
         let engine = Engine::at(&engine_root).unwrap();
         (dir, project, engine)
+    }
+
+    #[test]
+    fn switches_indexers_and_keeps_other_settings() {
+        let (dir, _, engine) = fixture();
+        let path = dir.path().join("settings.json");
+        let defaults = project_settings(&engine);
+        fs::write(
+            &path,
+            r#"{"tab_size": 3, "lsp": {"clangd": {"settings": 1}}}"#,
+        )
+        .unwrap();
+        // Whether this PC has clangd decides if it can be switched on.
+        if choose_indexer(&path, Indexer::Wu, &defaults).is_ok() {
+            merge_settings(&path, &defaults).unwrap();
+            let settings: Value =
+                serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            let arguments = settings
+                .pointer("/lsp/clangd/binary/arguments")
+                .and_then(Value::as_array)
+                .unwrap();
+            assert_eq!(arguments[0], "clangd");
+            assert_eq!(arguments.len(), 6, "{arguments:?}");
+        }
+        choose_indexer(&path, Indexer::Clangd, &defaults).unwrap();
+        let settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            settings.pointer("/lsp/clangd/binary"),
+            defaults.pointer("/lsp/clangd/binary")
+        );
+        assert_eq!(settings["tab_size"], 3);
+        assert_eq!(settings.pointer("/lsp/clangd/settings"), Some(&json!(1)));
     }
 
     #[test]
@@ -1168,6 +1262,7 @@ mod tests {
                     skip_compile_database: false,
                     index_scope: scope,
                     quiet: true,
+                    indexer: None,
                 },
             )
             .unwrap();
@@ -1289,6 +1384,7 @@ mod tests {
                 skip_compile_database: true,
                 index_scope: IndexScope::Dependencies,
                 quiet: true,
+                indexer: None,
             },
         )
         .unwrap();
@@ -1312,6 +1408,7 @@ mod tests {
                 skip_compile_database: true,
                 index_scope: IndexScope::Dependencies,
                 quiet: true,
+                indexer: None,
             },
         )
         .unwrap();

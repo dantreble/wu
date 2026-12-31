@@ -1,8 +1,11 @@
 //! `wu-unreal`: open Unreal Engine projects in Wu.
 
+mod clangd_proxy;
+mod code_index;
 mod engine;
 mod engine_database;
 mod engine_index;
+mod index_command;
 mod index_scope;
 mod integration;
 mod lsp;
@@ -47,6 +50,10 @@ enum Commands {
         /// Which files clangd indexes.
         #[arg(long, value_enum, default_value_t)]
         index: IndexScope,
+        /// Switch what indexes the code: `wu` reads it as text in seconds,
+        /// `clangd` compiles every file. Kept until changed.
+        #[arg(long, value_enum)]
+        indexer: Option<setup::Indexer>,
         /// Also open the engine folder in the window. Needs a Wu with
         /// `language_servers_for_folders`; older ones start a second clangd for it.
         #[arg(long)]
@@ -64,6 +71,10 @@ enum Commands {
         /// Which files clangd indexes.
         #[arg(long, value_enum, default_value_t)]
         index: IndexScope,
+        /// Switch what indexes the code: `wu` reads it as text in seconds,
+        /// `clangd` compiles every file. Kept until changed.
+        #[arg(long, value_enum)]
+        indexer: Option<setup::Indexer>,
         #[arg(long, short)]
         quiet: bool,
     },
@@ -87,6 +98,12 @@ enum Commands {
     Register,
     /// Remove the "Open with Wu" Explorer verb (Windows).
     Unregister,
+    /// Build or query wu's own index of the project's and engine's code, which
+    /// needs no compile database.
+    Index(index_command::IndexArgs),
+    /// Run clangd on stdio for the open files only, and answer for the rest of
+    /// the code from wu's own index. Everything after `--` goes to clangd.
+    Clangd(clangd_proxy::ClangdArgs),
     /// Run the Unreal specifier language server on stdio (started by the Wu extension).
     Lsp,
 }
@@ -115,6 +132,7 @@ fn run(cli: Cli) -> Result<()> {
             project,
             no_compile_db,
             index,
+            indexer,
             engine_folder,
         } => {
             let (project, engine) = load(&project)?;
@@ -130,6 +148,7 @@ fn run(cli: Cli) -> Result<()> {
                 skip_compile_database: true,
                 index_scope: index,
                 quiet: false,
+                indexer,
             };
             // Project files first so Wu sees tasks and settings on open…
             setup::run(&project, &engine, &options)?;
@@ -151,6 +170,7 @@ fn run(cli: Cli) -> Result<()> {
             force,
             no_compile_db,
             index,
+            indexer,
             quiet,
         } => {
             let (project, engine) = load(&project)?;
@@ -163,6 +183,7 @@ fn run(cli: Cli) -> Result<()> {
                     skip_compile_database: no_compile_db,
                     index_scope: index,
                     quiet,
+                    indexer,
                 },
             )
         }
@@ -213,6 +234,8 @@ fn run(cli: Cli) -> Result<()> {
         }
         Commands::Register => register(),
         Commands::Unregister => unregister(),
+        Commands::Index(args) => index_command::run(args),
+        Commands::Clangd(args) => clangd_proxy::run(args),
         Commands::Lsp => lsp::serve(),
     }
 }

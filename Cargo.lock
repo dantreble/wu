@@ -15902,11 +15902,13 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "memmap2",
  "serde",
  "serde_json",
  "serde_json_lenient",
  "snippet",
  "tempfile",
+ "url",
  "which",
  "windows-registry 0.6.1",
 ]

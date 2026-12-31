@@ -66,12 +66,22 @@ this work.
   the PDB. LLDB's scripted frame providers were tried first and crashed.
 - **clangd shows 0% for a couple of minutes** on opening a project it has already
   indexed. It is loading the saved index, not starting again.
+- **Changing what the scanner finds needs a new `MAGIC`** in
+  `src/code_index/store.rs`, or saved indexes keep the old answers.
+- **wu merges the answers of all language servers**, so the index answers through
+  `wu-unreal clangd`, which sits between wu and clangd, instead of as a second
+  server that would list everything twice.
+- **Windows cannot replace a mapped file.** Each saved index gets a new name, and
+  older ones are deleted once nothing has them open.
+- **tree-sitter was tried for the index.** It ran at 7 MB/s and failed to parse
+  61 of 77 engine files, because it does not know Unreal's macros.
 - **Release tags must not start with `v`**, which starts the release workflow.
 
 ## Open problems
 
 - **Indexing the engine for the first time is slow.** The index is not shared
   between projects or PCs. `--index project` skips engine `.cpp` files.
+  `--indexer wu` avoids it, but has not been tried on a whole engine yet.
 - **Coming forward can fail and stay failed.** If Windows refuses once,
   `SetActiveWindow` still marks Wu as active, so `is_window_active()` is wrong and
   later stops skip the request. Calling `activate_window` on every stop, and

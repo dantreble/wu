@@ -1,0 +1,633 @@
+#![allow(clippy::disallowed_methods, reason = "tooling is exempt")]
+//! `wu-unreal clangd`: sits between wu and clangd. clangd compiles only the
+//! files that are open, for diagnostics, completion and exact answers there.
+//! Questions about the rest of the code are answered from wu's own index, so
+//! nothing waits for clangd to compile the engine.
+
+use crate::code_index::resolver::{Document, Resolver, Target};
+use crate::code_index::{CodeIndex, Found, is_source_file, normalize};
+use crate::index_command;
+use crate::lsp::{offset_at, read_body, write_body};
+use anyhow::{Context as _, Result};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
+use std::time::{Duration, Instant};
+use url::Url;
+
+/// How long clangd may take to improve on an answer the index already has. It
+/// can need a minute to compile a file that was just opened.
+const CLANGD_PATIENCE: Duration = Duration::from_millis(400);
+const SYMBOL_LIMIT: usize = 200;
+const WATCH_REGISTRATION: &str = "wu-unreal/watch";
+const PROGRESS_REQUEST: &str = "wu-unreal/progress";
+
+#[derive(clap::Args)]
+pub struct ClangdArgs {
+    /// The clangd to run. Defaults to the one on PATH, then the one wu downloaded.
+    #[arg(long)]
+    clangd: Option<PathBuf>,
+    /// Index these folders instead of the project here and its engine.
+    #[arg(long, value_name = "FOLDER")]
+    folder: Vec<PathBuf>,
+    #[arg(last = true)]
+    arguments: Vec<String>,
+}
+
+pub fn find_clangd() -> Option<PathBuf> {
+    if let Ok(path) = which::which("clangd") {
+        return Some(path);
+    }
+    let data = dirs::data_local_dir()?;
+    let name = format!("clangd{}", std::env::consts::EXE_SUFFIX);
+    ["Wu", "wu"]
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(data.join(folder).join("languages/clangd")).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("bin").join(&name))
+        .filter(|path| path.is_file())
+        .max_by_key(|path| {
+            path.metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+        })
+}
+
+/// The parts of a message that decide where it goes.
+#[derive(Deserialize)]
+struct Envelope {
+    id: Option<Value>,
+    method: Option<String>,
+}
+
+struct Proxy {
+    /// `None` until a saved or new index can answer.
+    index: RwLock<Option<CodeIndex>>,
+    documents: Mutex<HashMap<String, Arc<String>>>,
+    /// Files whose contents the index has not seen.
+    changed: Mutex<HashSet<String>>,
+    client: Mutex<BufWriter<std::io::Stdout>>,
+    clangd: Mutex<ChildStdin>,
+    /// Requests whose answer from clangd goes to a thread here first.
+    waiting: Mutex<HashMap<String, mpsc::Sender<Value>>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn run(args: ClangdArgs) -> Result<()> {
+    let program = args
+        .clangd
+        .or_else(find_clangd)
+        .context("clangd is not installed: open a C++ file with wu's own indexer off once, and wu downloads it")?;
+    let mut child = Command::new(&program)
+        .args(&args.arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting {}", program.display()))?;
+    let clangd_input = child.stdin.take().context("no pipe to clangd")?;
+    let clangd_output = child.stdout.take().context("no pipe from clangd")?;
+    let proxy = Arc::new(Proxy {
+        index: RwLock::new(None),
+        documents: Mutex::default(),
+        changed: Mutex::default(),
+        client: Mutex::new(BufWriter::new(std::io::stdout())),
+        clangd: Mutex::new(clangd_input),
+        waiting: Mutex::default(),
+    });
+
+    std::thread::spawn({
+        let proxy = proxy.clone();
+        move || {
+            let mut reader = BufReader::new(std::io::stdin());
+            loop {
+                match read_body(&mut reader) {
+                    Ok(Some(body)) => {
+                        if let Err(error) = proxy.from_client(body, &args.folder) {
+                            eprintln!("wu-unreal: {error:#}");
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        eprintln!("wu-unreal: reading from wu: {error:#}");
+                        break;
+                    }
+                }
+            }
+            // wu is gone or asked to exit, and clangd exits at the end of its input.
+            std::process::exit(0);
+        }
+    });
+
+    let mut reader = BufReader::new(clangd_output);
+    while let Some(body) = read_body(&mut reader)? {
+        proxy.from_clangd(body)?;
+    }
+    let status = child.wait()?;
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+impl Proxy {
+    fn send_to_client(&self, message: &Value) -> Result<()> {
+        write_body(&mut *lock(&self.client), &serde_json::to_vec(message)?)
+    }
+
+    fn send_to_clangd(&self, body: &[u8]) -> Result<()> {
+        write_body(&mut *lock(&self.clangd), body)
+    }
+
+    fn from_clangd(&self, body: Vec<u8>) -> Result<()> {
+        if !lock(&self.waiting).is_empty() {
+            let envelope: Envelope = serde_json::from_slice(&body)?;
+            if envelope.method.is_none()
+                && let Some(id) = envelope.id
+                && let Some(sender) = lock(&self.waiting).remove(&id.to_string())
+            {
+                // Nobody listens once the index has answered instead.
+                sender.send(serde_json::from_slice(&body)?).ok();
+                return Ok(());
+            }
+        }
+        write_body(&mut *lock(&self.client), &body)
+    }
+
+    fn from_client(self: &Arc<Self>, body: Vec<u8>, folders: &[PathBuf]) -> Result<()> {
+        let envelope: Envelope = serde_json::from_slice(&body)?;
+        let Some(method) = envelope.method else {
+            let is_ours = matches!(
+                envelope.id.as_ref().and_then(Value::as_str),
+                Some(WATCH_REGISTRATION | PROGRESS_REQUEST)
+            );
+            return if is_ours {
+                Ok(())
+            } else {
+                self.send_to_clangd(&body)
+            };
+        };
+        match method.as_str() {
+            "initialized" => {
+                self.send_to_clangd(&body)?;
+                self.watch_files()?;
+                let proxy = self.clone();
+                let folders = folders.to_vec();
+                std::thread::spawn(move || {
+                    if let Err(error) = proxy.load_index(&folders) {
+                        eprintln!("wu-unreal: indexing: {error:#}");
+                    }
+                });
+                Ok(())
+            }
+            "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
+                self.track_document(&method, &serde_json::from_slice(&body)?);
+                self.send_to_clangd(&body)
+            }
+            "workspace/didChangeWatchedFiles" => {
+                let message: Value = serde_json::from_slice(&body)?;
+                let changes = message.pointer("/params/changes").and_then(Value::as_array);
+                let open = lock(&self.documents);
+                for path in changes
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|change| path_of(change.get("uri")?.as_str()?))
+                    .filter(|path| is_source_file(path) && !open.contains_key(path))
+                {
+                    lock(&self.changed).insert(path);
+                }
+                drop(open);
+                self.send_to_clangd(&body)
+            }
+            "textDocument/definition"
+            | "textDocument/references"
+            | "textDocument/implementation"
+            | "workspace/symbol" => {
+                let message: Value = serde_json::from_slice(&body)?;
+                let id = envelope.id.context("a request without an id")?;
+                let (sender, receiver) = mpsc::channel();
+                lock(&self.waiting).insert(id.to_string(), sender);
+                self.send_to_clangd(&body)?;
+                let proxy = self.clone();
+                std::thread::spawn(move || {
+                    let params = message.get("params").unwrap_or(&Value::Null);
+                    let answer = proxy
+                        .answer(&method, params, &id, &receiver)
+                        .unwrap_or_else(|| json!({ "result": null }));
+                    if let Err(error) = proxy.respond(&id, answer) {
+                        eprintln!("wu-unreal: answering {method}: {error:#}");
+                    }
+                });
+                Ok(())
+            }
+            _ => self.send_to_clangd(&body),
+        }
+    }
+
+    fn respond(&self, id: &Value, mut answer: Value) -> Result<()> {
+        answer["jsonrpc"] = json!("2.0");
+        answer["id"] = id.clone();
+        self.send_to_client(&answer)
+    }
+
+    /// Asks wu to report files changed by other programs, such as git.
+    fn watch_files(&self) -> Result<()> {
+        self.send_to_client(&json!({
+            "jsonrpc": "2.0",
+            "id": WATCH_REGISTRATION,
+            "method": "client/registerCapability",
+            "params": { "registrations": [{
+                "id": WATCH_REGISTRATION,
+                "method": "workspace/didChangeWatchedFiles",
+                "registerOptions": { "watchers": [
+                    { "globPattern": "**/*.{h,hh,hpp,hxx,inl,ipp,c,cc,cpp,cxx}" },
+                ] },
+            }] },
+        }))
+    }
+
+    fn load_index(&self, folders: &[PathBuf]) -> Result<()> {
+        let index = index_command::open_for(Path::new("."), None, folders)?;
+        let refreshes: Vec<_> = index
+            .indexes
+            .iter()
+            .map(|index| index.start_refresh())
+            .collect();
+        let write = || self.index.write().unwrap_or_else(PoisonError::into_inner);
+        // The saved version can answer while changes are looked for.
+        *write() = Some(index);
+
+        self.send_to_client(&json!({
+            "jsonrpc": "2.0",
+            "id": PROGRESS_REQUEST,
+            "method": "window/workDoneProgress/create",
+            "params": { "token": PROGRESS_REQUEST },
+        }))?;
+        let report = |value: Value| {
+            self.send_to_client(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/progress",
+                "params": { "token": PROGRESS_REQUEST, "value": value },
+            }))
+        };
+        report(json!({ "kind": "begin", "title": "Indexing Unreal code", "percentage": 0 }))?;
+        let last_report = Mutex::new(Instant::now());
+        let mut result = Ok(());
+        for (position, refresh) in refreshes.into_iter().enumerate() {
+            let refreshed = refresh.run(false, &|done, total| {
+                let mut last_report = lock(&last_report);
+                if last_report.elapsed() >= Duration::from_millis(250) {
+                    *last_report = Instant::now();
+                    report(json!({
+                        "kind": "report",
+                        "message": format!("{done}/{total}"),
+                        "percentage": done * 100 / total.max(1),
+                    }))
+                    .ok();
+                }
+            });
+            let finished = refreshed.and_then(|refreshed| {
+                match write()
+                    .as_mut()
+                    .and_then(|index| index.indexes.get_mut(position))
+                {
+                    Some(index) => index.finish_refresh(refreshed),
+                    None => Ok(()),
+                }
+            });
+            if finished.is_err() {
+                result = finished;
+            }
+        }
+        // Unsaved text takes the place of what was read from disk.
+        let open: Vec<String> = lock(&self.documents).keys().cloned().collect();
+        lock(&self.changed).extend(open);
+        report(json!({ "kind": "end" }))?;
+        result
+    }
+
+    fn track_document(&self, method: &str, message: &Value) {
+        let Some(path) = message
+            .pointer("/params/textDocument/uri")
+            .and_then(Value::as_str)
+            .and_then(path_of)
+        else {
+            return;
+        };
+        let mut documents = lock(&self.documents);
+        match method {
+            "textDocument/didOpen" => {
+                let text = message
+                    .pointer("/params/textDocument/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                documents.insert(path.clone(), Arc::new(text.to_string()));
+            }
+            "textDocument/didChange" => {
+                if let Some(text) = documents.get_mut(&path) {
+                    let text = Arc::make_mut(text);
+                    for change in message
+                        .pointer("/params/contentChanges")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        apply_change(text, change);
+                    }
+                }
+            }
+            _ => {
+                documents.remove(&path);
+            }
+        }
+        lock(&self.changed).insert(path);
+    }
+
+    /// Gives the index the current text of edited files, then runs `query`.
+    /// `None` while there is no index.
+    fn with_index<T>(&self, query: impl FnOnce(&CodeIndex) -> T) -> Option<T> {
+        let changed: Vec<String> = lock(&self.changed).drain().collect();
+        let mut guard = self.index.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = guard.as_mut() else {
+            lock(&self.changed).extend(changed);
+            return None;
+        };
+        for path in changed.iter().filter(|path| is_source_file(path)) {
+            let open = lock(&self.documents).get(path).cloned();
+            match open {
+                Some(text) => index.update_file(path, Some(text.as_bytes())),
+                None => {
+                    let contents = crate::code_index::read_source(Path::new(path)).ok();
+                    index.update_file(path, contents.as_deref());
+                }
+            }
+        }
+        if let Err(error) = index.prepare() {
+            eprintln!("wu-unreal: indexing edited files: {error:#}");
+        }
+        drop(guard);
+        let guard = self.index.read().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(query)
+    }
+
+    fn answer(
+        &self,
+        method: &str,
+        params: &Value,
+        id: &Value,
+        clangd: &mpsc::Receiver<Value>,
+    ) -> Option<Value> {
+        if method == "workspace/symbol" {
+            let query = params.get("query").and_then(Value::as_str).unwrap_or("");
+            let found = self
+                .with_index(|index| index.search(query, SYMBOL_LIMIT))
+                .filter(|found| !found.is_empty());
+            let Some(found) = found else {
+                return clangd.recv().ok();
+            };
+            self.stop_waiting(id);
+            return Some(
+                json!({ "result": found.iter().map(symbol_information).collect::<Vec<_>>() }),
+            );
+        }
+
+        let position = self.position(params);
+        let Some((path, text, offset)) = position else {
+            return clangd.recv().ok();
+        };
+        let document = Document::new(path.into(), text.as_bytes().to_vec());
+        let Some(token) = document.token_at(offset) else {
+            return clangd.recv().ok();
+        };
+        match method {
+            "textDocument/definition" => {
+                let own = self
+                    .with_index(|index| {
+                        match Resolver::new(index).definitions(&document, token)? {
+                            Target::Symbols(found) => {
+                                Some(found.iter().map(location).collect::<Vec<_>>())
+                            }
+                            // clangd is exact here, and quick once the file is compiled.
+                            Target::Local(declaration) => {
+                                let declared = document.location(declaration)?;
+                                Some(vec![range_location(
+                                    &document.path,
+                                    declared.line,
+                                    declared.column,
+                                    declared.length,
+                                )])
+                            }
+                        }
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                let exact = if own.is_empty() {
+                    clangd.recv().ok()
+                } else {
+                    clangd.recv_timeout(CLANGD_PATIENCE).ok()
+                };
+                let Some(mut exact) = exact else {
+                    self.stop_waiting(id);
+                    return Some(json!({ "result": own }));
+                };
+                match exact.get_mut("result").and_then(Value::as_array_mut) {
+                    Some(locations) if !locations.is_empty() => {
+                        let name = document.name(token).to_string();
+                        self.with_index(|index| {
+                            let resolver = Resolver::new(index);
+                            for location in locations {
+                                replace_with_body(&resolver, location, &name, &document, token);
+                            }
+                        });
+                        Some(exact)
+                    }
+                    _ if own.is_empty() => Some(exact),
+                    _ => Some(json!({ "result": own })),
+                }
+            }
+            "textDocument/implementation" => {
+                let own = self
+                    .with_index(|index| {
+                        let resolver = Resolver::new(index);
+                        match resolver.resolve(&document, token)? {
+                            Target::Symbols(found) => Some(
+                                resolver
+                                    .implementations(&found)
+                                    .iter()
+                                    .map(location)
+                                    .collect::<Vec<_>>(),
+                            ),
+                            Target::Local(_) => None,
+                        }
+                    })
+                    .flatten()
+                    .unwrap_or_default();
+                if own.is_empty() {
+                    return clangd.recv().ok();
+                }
+                self.stop_waiting(id);
+                Some(json!({ "result": own }))
+            }
+            _ => {
+                let own = self
+                    .with_index(|index| index.references(&document, token))
+                    .unwrap_or_default();
+                let own: Vec<Value> = own
+                    .iter()
+                    .filter(|reference| reference.is_certain)
+                    .map(|reference| {
+                        range_location(
+                            &reference.path,
+                            reference.line,
+                            reference.column,
+                            reference.length,
+                        )
+                    })
+                    .collect();
+                if own.is_empty() {
+                    return clangd.recv().ok();
+                }
+                self.stop_waiting(id);
+                Some(json!({ "result": own }))
+            }
+        }
+    }
+
+    /// The document and byte offset a request is about.
+    fn position(&self, params: &Value) -> Option<(String, Arc<String>, usize)> {
+        let path = path_of(params.pointer("/textDocument/uri")?.as_str()?)?;
+        let text = lock(&self.documents).get(&path)?.clone();
+        let line = params.pointer("/position/line")?.as_u64()? as usize;
+        let character = params.pointer("/position/character")?.as_u64()? as usize;
+        let offset = offset_at(&text, line, character)?;
+        Some((path, text, offset))
+    }
+
+    /// Tells clangd its answer is no longer needed. The answer still comes, and
+    /// `from_clangd` drops it.
+    fn stop_waiting(&self, id: &Value) {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": id },
+        });
+        if let Err(error) = self.send_to_clangd(message.to_string().as_bytes()) {
+            eprintln!("wu-unreal: cancelling: {error:#}");
+        }
+    }
+}
+
+/// Points clangd's answer at a function's body when clangd, which has only
+/// compiled this file, knows no more than its declaration.
+fn replace_with_body(
+    resolver: &Resolver,
+    location: &mut Value,
+    name: &str,
+    document: &Document,
+    token: usize,
+) {
+    let Some(body) = (|| {
+        let path = path_of(location.get("uri")?.as_str()?)?;
+        let line = location.pointer("/range/start/line")?.as_u64()? as u32;
+        resolver.body_of(name, &path, line)
+    })() else {
+        return;
+    };
+    // On the body itself, the declaration is where to go.
+    let is_here = body.path == document.path
+        && document
+            .token(token)
+            .is_some_and(|token| token.line == body.symbol.line);
+    if !is_here {
+        *location = self::location(&body);
+    }
+}
+
+fn apply_change(text: &mut String, change: &Value) {
+    let Some(new_text) = change.get("text").and_then(Value::as_str) else {
+        return;
+    };
+    let offset = |end: &str| {
+        let line = change.pointer(&format!("/range/{end}/line"))?.as_u64()?;
+        let character = change
+            .pointer(&format!("/range/{end}/character"))?
+            .as_u64()?;
+        Some(offset_at(text, line as usize, character as usize).unwrap_or(text.len()))
+    };
+    match (offset("start"), offset("end")) {
+        (Some(start), Some(end)) if start <= end => text.replace_range(start..end, new_text),
+        _ => *text = new_text.to_string(),
+    }
+}
+
+fn path_of(uri: &str) -> Option<String> {
+    Some(normalize(&Url::parse(uri).ok()?.to_file_path().ok()?))
+}
+
+fn range_location(path: &str, line: u32, column: u32, length: u32) -> Value {
+    json!({
+        "uri": Url::from_file_path(path).map(String::from).unwrap_or_default(),
+        "range": {
+            "start": { "line": line, "character": column },
+            "end": { "line": line, "character": column + length },
+        },
+    })
+}
+
+fn location(found: &Found) -> Value {
+    let symbol = &found.symbol;
+    range_location(
+        &found.path,
+        symbol.line,
+        symbol.column,
+        symbol.name.encode_utf16().count() as u32,
+    )
+}
+
+fn symbol_information(found: &Found) -> Value {
+    use crate::code_index::scanner::SymbolKind;
+    let kind = match found.symbol.kind {
+        SymbolKind::Class | SymbolKind::Alias => 5,
+        SymbolKind::Struct | SymbolKind::Union => 23,
+        SymbolKind::Enum => 10,
+        SymbolKind::Enumerator => 22,
+        SymbolKind::Function => 12,
+        SymbolKind::Method => 6,
+        SymbolKind::Field => 8,
+        SymbolKind::Variable => 13,
+        SymbolKind::Macro => 14,
+    };
+    json!({
+        "name": found.symbol.name,
+        "kind": kind,
+        "containerName": found.symbol.container,
+        "location": location(found),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applies_edits_in_utf16_positions() {
+        let mut text = "int é😀x;\nint y;\n".to_string();
+        apply_change(
+            &mut text,
+            &json!({
+                "range": {
+                    "start": { "line": 0, "character": 7 },
+                    "end": { "line": 1, "character": 4 },
+                },
+                "text": "z, ",
+            }),
+        );
+        assert_eq!(text, "int é😀z, y;\n");
+        apply_change(&mut text, &json!({ "text": "whole" }));
+        assert_eq!(text, "whole");
+    }
+}

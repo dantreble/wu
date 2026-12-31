@@ -106,6 +106,34 @@ files are indexed, and clangd starts on them at your next edit or file open.
 files use the project's clangd (`language_servers_for_folders`), so there is
 no second index in memory. That setting needs a Wu built from this fork.
 
+### wu's own index
+
+`wu-unreal setup path/to/Game.uproject --indexer wu` replaces clangd's
+background index with one that reads the code as text, as Rider does, instead of
+compiling every file. clangd still runs, but only compiles the files you open:
+it provides their errors and completion. Restart clangd or reopen the project
+after switching. `--indexer clangd` switches back.
+
+The index covers every header and `.cpp` file in your project and the engine,
+except `ThirdParty` folders, whatever the `--index` scope. It answers symbol
+search and find references, go to implementation, and go to definition wherever
+clangd has not compiled the file yet or only knows the declaration. It is saved
+in wu's cache folder, the engine's part is shared between projects, and later
+opens only read files that changed.
+
+Reading text has limits:
+
+- Code in every `#if` branch is indexed, including branches your build skips.
+- References that cannot be told apart, such as calls through a template
+  parameter, are left in, so there can be a few too many.
+- Before clangd is ready, a call to an overloaded function can list every
+  overload that takes that many arguments.
+- Names built inside your own multi-line macros are not found.
+
+`wu-unreal index path/to/Game.uproject` builds the index and prints its size and
+time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or
+`--references FILE:LINE:COLUMN` to ask it directly.
+
 ### Engine discovery
 
 Same order UnrealVersionSelector uses:
