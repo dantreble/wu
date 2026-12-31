@@ -823,6 +823,16 @@ impl Proxy {
         };
         let mut answer = clangd.recv().ok()?;
         if answer.get("error").is_none() {
+            let index = self.index.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(index) = index.as_ref() {
+                missing_includes::include_definitions(
+                    index,
+                    &mut lock(&self.modules),
+                    &document,
+                    &mut answer,
+                );
+            }
+            drop(index);
             missing_includes::add_completions(&mut answer, &typed.prefix, items, is_cut_short);
         }
         Some(answer)
