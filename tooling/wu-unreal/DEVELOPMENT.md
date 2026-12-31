@@ -9,6 +9,7 @@ covers using it.
 | --- | --- |
 | Helper: engine discovery, compile database, tasks, debug scenarios, specifier server | `tooling/wu-unreal/src` |
 | LLDB script: symbol loading, corrected PDBs, variable summaries | `tooling/wu-unreal/src/unreal_debugger.py`, embedded in the helper |
+| New Unreal Class dialog; its files and class list come from the helper's `new-class` command | `crates/unreal_ui`, `tooling/wu-unreal/src/new_class.rs` |
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
 | Extension | `extensions/unreal` |
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |

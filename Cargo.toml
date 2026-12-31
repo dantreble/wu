@@ -159,6 +159,7 @@ members = [
     "crates/ui_input",
     "crates/ui_macros",
     "crates/ui_prompt",
+    "crates/unreal_ui",
     "crates/util",
     "crates/util_macros",
     "crates/watch",
@@ -354,6 +355,7 @@ ui = { path = "crates/ui" }
 ui_input = { path = "crates/ui_input" }
 ui_macros = { path = "crates/ui_macros" }
 ui_prompt = { path = "crates/ui_prompt" }
+unreal_ui = { path = "crates/unreal_ui" }
 util = { path = "crates/util" }
 util_macros = { path = "crates/util_macros" }
 watch = { path = "crates/watch" }

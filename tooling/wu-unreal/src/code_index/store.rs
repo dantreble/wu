@@ -11,7 +11,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Change this with the format or the scanner's rules, so old files are rebuilt.
-const MAGIC: &[u8; 8] = b"WUUECI01";
+const MAGIC: &[u8; 8] = b"WUUECI02";
 const HEADER_LENGTH: usize = 8 + 8 * SECTIONS;
 const SECTIONS: usize = 7;
 const FILE_RECORD: usize = 24;
@@ -432,6 +432,10 @@ impl Segment {
             .get(usize::from(kind))
             .copied()
             .unwrap_or(SymbolKind::Variable)
+    }
+
+    pub fn symbol_flags(&self, index: usize) -> u8 {
+        (self.number(self.symbol_record(index) + 20) >> 24) as u8
     }
 
     pub fn symbol(&self, index: usize) -> Symbol {

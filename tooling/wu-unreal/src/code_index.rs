@@ -15,7 +15,7 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store::{Builder, FileStamp, Segment};
 
 const EXTENSIONS: &[&str] = &[
@@ -106,6 +106,13 @@ impl Index {
             .collect();
         files.sort();
         files
+    }
+
+    /// When the index was last written, or `None` if there is none to use.
+    pub fn saved_at(&self) -> Option<SystemTime> {
+        self.base.as_ref()?;
+        let (version, _) = self.saved_files().pop()?;
+        UNIX_EPOCH.checked_add(Duration::from_millis(version.try_into().ok()?))
     }
 
     pub fn contains(&self, path: &str) -> bool {
@@ -218,6 +225,26 @@ impl Index {
         let mut found = Vec::new();
         for (segment, replaced) in self.segments() {
             for symbol in segment.symbols_named(name) {
+                let file = segment.symbol_file(symbol);
+                if replaced.is_none_or(|replaced| !replaced.contains(&file)) {
+                    found.push(Found {
+                        path: segment.path(file).into(),
+                        symbol: segment.symbol(symbol),
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// Symbols that have all of the scanner's `flags`.
+    pub fn symbols_flagged(&self, flags: u8) -> Vec<Found> {
+        let mut found = Vec::new();
+        for (segment, replaced) in self.segments() {
+            for symbol in 0..segment.symbol_count() {
+                if segment.symbol_flags(symbol) & flags != flags {
+                    continue;
+                }
                 let file = segment.symbol_file(symbol);
                 if replaced.is_none_or(|replaced| !replaced.contains(&file)) {
                     found.push(Found {

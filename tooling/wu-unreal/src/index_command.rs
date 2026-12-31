@@ -60,7 +60,7 @@ pub fn open_for(
 }
 
 /// The project's index, and the engine's, which other projects share.
-fn open(project: &Project, engine_root: &Path) -> Result<CodeIndex> {
+pub fn open(project: &Project, engine_root: &Path) -> Result<CodeIndex> {
     let source_folders = |root: &Path| {
         ["Source", "Plugins", "Platforms"]
             .iter()

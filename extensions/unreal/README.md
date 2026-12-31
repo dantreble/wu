@@ -190,6 +190,20 @@ builds, then launches the editor under CodeLLDB. On Windows it also:
 Source paths are mapped so that breakpoints match: recent engines record files
 under `Z:\UEVFS` instead of their real folder.
 
+**New classes** (`unreal: new class`, or **New Unreal Class…** on a folder in the
+project panel): pick a parent under Common Parents or search every Unreal class
+your project can derive from under All Parents, then enter a name without its
+prefix. The files come from the engine's own class templates and go where the
+Unreal Editor would put them: a header in `Public` has its source in the same
+folder under `Private`. The dialog starts in the folder you clicked, or the
+active file's. It shows both paths, and warns when the parent's module is not in
+your `Build.cs`.
+
+All Parents reads wu's own index, whichever indexer the project uses, so the
+first use on an engine that has none takes a minute or more. Close the dialog if
+you like; the index is finished anyway. The first class of a project without any
+C++ still has to come from the Unreal Editor, which creates the module too.
+
 **Settings** (merged into `.wu/settings.json`, your own keys win):
 `Binaries`, `Intermediate`, `DerivedDataCache` and `Saved` are hidden;
 `.uproject`/`.uplugin` are JSON with schemas; C++ uses tabs, width 4, per the
