@@ -13,6 +13,8 @@ It comes in three pieces:
 | `wu-unreal` helper | `tooling/wu-unreal` | Finds the engine, writes the project model (`.wu/tasks.json`, `.wu/debug.json`, `.wu/settings.json`, `.clangd`), generates `compile_commands.json`, opens Wu, and runs the specifier language server. |
 | `WuSourceCodeAccess` plugin | `tooling/wu-unreal/unreal-plugin` | Unreal Editor plugin: double-clicking a C++ class, "Open Source Code" and compile errors open in Wu, in the project's window. |
 
+To change this code, start with `tooling/wu-unreal/DEVELOPMENT.md`.
+
 ## Install
 
 On Windows, a package made with `script/package-unreal.ps1` needs no Rust: unzip
