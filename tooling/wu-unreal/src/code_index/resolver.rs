@@ -693,6 +693,21 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
+    /// Members called `name` in the classes of `target`, and in those they derive
+    /// from or that derive from them.
+    pub fn related_members(&self, name: &str, target: &[Found]) -> Vec<Found> {
+        self.symbols_named(name)
+            .iter()
+            .filter(|found| {
+                matches!(found.symbol.kind, SymbolKind::Method | SymbolKind::Field)
+                    && target.iter().any(|target| {
+                        self.is_related(&target.symbol.container, &found.symbol.container)
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Definitions that override a method, and its own.
     pub fn implementations(&self, found: &[Found]) -> Vec<Found> {
         let mut implementations = Vec::new();

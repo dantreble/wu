@@ -829,6 +829,17 @@ impl CodeIndex {
             }
             None => return Vec::new(),
         };
+        self.references_to(document, name, &target)
+    }
+
+    /// Every use of `name` as one of `target`. `document` is read as given, and
+    /// other files as they are on disk.
+    pub fn references_to(
+        &self,
+        document: &Document,
+        name: &str,
+        target: &[Found],
+    ) -> Vec<Reference> {
         let files = self.files_mentioning(name);
         let next = AtomicUsize::new(0);
         let references = Mutex::new(Vec::new());
@@ -849,7 +860,7 @@ impl CodeIndex {
                         };
                         found.extend(
                             resolver
-                                .references(searched, name, &target)
+                                .references(searched, name, target)
                                 .into_iter()
                                 .filter_map(|(token, certain)| reference(searched, token, certain)),
                         );

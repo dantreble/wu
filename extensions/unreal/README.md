@@ -137,6 +137,9 @@ Reading text has limits:
 - Before clangd is ready, a call to an overloaded function can list every
   overload that takes that many arguments.
 - Names built inside your own multi-line macros are not found.
+- Rename changes every use it is sure of, and says how many it left. Overloads
+  with the same name are renamed together. It refuses, and changes nothing, for
+  names declared in the engine or while the index is not ready.
 - Completion adds types that your file does not include yet, but not functions
   or types inside a namespace. The quick fix covers those too.
 
