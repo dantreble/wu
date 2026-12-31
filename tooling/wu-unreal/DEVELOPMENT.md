@@ -56,6 +56,10 @@ this work.
   `Z:\UEVFS`, a drive that exists only during the build. The project, engine,
   compiler and Windows SDK are all affected. clangd reads our copies in
   `.wu/compile-database/project` instead.
+- **Some engine modules do not compile merged.** clangd's log then says
+  `Failed to compile ...Module.<Name>...`. If each file compiles alone, add the module
+  to `UNMERGED_MODULES` in `engine_database.rs`. `CQTest` is the only one among the
+  modules Lyra uses in 5.9.
 - **Bump the scope marker** in `update_compile_database` when the database's
   contents change, or existing projects keep the old one.
 - **Test the debugger with a real window.** With `-nullrhi` no shaders compile, so

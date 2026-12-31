@@ -81,8 +81,13 @@ precompiled-header wrappers the engine ships for each module. The only line
 clangd cannot resolve in those files is the final `#include "X.gen.cpp"`,
 because launcher installs do not include generated `.cpp` files.
 
-As in Unreal's unity builds, clangd indexes these files merged, about 384 KB at
-a time, so it reads the shared headers once per group instead of once per file.
+For an engine built from source, UnrealBuildTool lists the engine's files itself,
+and wu-unreal uses their flags as they are.
+
+As in Unreal's unity builds, clangd indexes the engine's files merged, about 384 KB
+at a time, so it reads the shared headers once per group instead of once per file.
+For an engine built from source this works on Windows only so far. Your own files
+are always indexed one by one.
 To stop clangd also indexing them one by one, setup adds a rule for that engine
 folder to your clangd user config (`%LOCALAPPDATA%\clangd\config.yaml` on
 Windows), after anything you already have there. Nothing is written to the
