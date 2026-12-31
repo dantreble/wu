@@ -2,6 +2,7 @@
 
 `unreal_project_symbols` loads debug symbols for the project's modules only.
 LLDB otherwise reads the PDB of every engine module, which takes many gigabytes.
+`unreal_engine_symbols Engine` adds the symbols of one engine module, to step into it.
 
 The formatters show strings, names, containers, objects and maths types by reading
 memory: evaluating C++ expressions, as Epic's formatters do, is unreliable with PDBs.
@@ -9,8 +10,10 @@ memory: evaluating C++ expressions, as Epic's formatters do, is unreliable with 
 
 import glob
 import json
+import mmap
 import os
 import shlex
+import shutil
 import struct
 
 import lldb
@@ -18,9 +21,27 @@ import lldb
 MAX_CHARACTERS = 2048
 MAX_ELEMENTS = 10000
 SYMBOLS_FOLDER = os.path.join(".wu", "debugger", "symbols")
+ENGINE_MODULES_FILE = os.path.join(".wu", "debugger", "engine-modules.txt")
+SYMBOL_READERS = ("native-pdb", "pdb")
 
 
 # Symbols
+
+# The folders and manifest of the project being debugged, for later commands.
+session = {}
+
+
+def manifest_modules(manifest):
+    """The DLLs listed in a build manifest, by module name."""
+    try:
+        with open(manifest, encoding="utf-8-sig") as file:
+            names = json.load(file).get("Modules", {})
+    except (OSError, ValueError) as error:
+        print("Skipped %s: %s" % (manifest, error))
+        return {}
+    folder = os.path.dirname(manifest)
+    paths = {name: os.path.join(folder, dll) for name, dll in names.items()}
+    return {name: path for name, path in paths.items() if os.path.isfile(path)}
 
 
 def project_modules(project_folder, manifest_name):
@@ -29,17 +50,47 @@ def project_modules(project_folder, manifest_name):
     folder = glob.escape(project_folder)
     manifests = glob.glob(os.path.join(folder, binaries))
     manifests += glob.glob(os.path.join(folder, "Plugins", "**", binaries), recursive=True)
-    modules = []
-    for manifest in manifests:
-        try:
-            with open(manifest, encoding="utf-8-sig") as file:
-                names = json.load(file).get("Modules", {}).values()
-        except (OSError, ValueError) as error:
-            print("Skipped %s: %s" % (manifest, error))
-            continue
-        paths = [os.path.join(os.path.dirname(manifest), name) for name in names]
-        modules += [path for path in paths if os.path.isfile(path)]
-    return modules
+    return [path for manifest in manifests for path in manifest_modules(manifest).values()]
+
+
+def engine_plugin_manifests(engine_folder, manifest_name):
+    # Skips content and source, which hold most of the engine's plugin files.
+    for folder, subfolders, _ in os.walk(os.path.join(engine_folder, "Plugins")):
+        if "Binaries" in subfolders:
+            manifest = os.path.join(folder, "Binaries", "Win64", manifest_name)
+            if os.path.isfile(manifest):
+                yield manifest
+        skipped = ("Binaries", "Content", "Intermediate", "Resources", "Shaders", "Source")
+        subfolders[:] = [name for name in subfolders if name not in skipped]
+
+
+def engine_modules(engine_folder, manifest_name, names):
+    """The DLLs of the engine modules called `names`, by lower-case name."""
+    wanted = {name.lower() for name in names}
+    found = {}
+
+    def search(manifest):
+        for name, path in manifest_modules(manifest).items():
+            if name.lower() in wanted:
+                found.setdefault(name.lower(), path)
+
+    search(os.path.join(engine_folder, "Binaries", "Win64", manifest_name))
+    if len(found) < len(wanted):
+        for manifest in engine_plugin_manifests(engine_folder, manifest_name):
+            search(manifest)
+            if len(found) == len(wanted):
+                break
+    return found
+
+
+def chosen_engine_modules(project_folder):
+    """The engine modules to load symbols for in every session: one name per line."""
+    try:
+        with open(os.path.join(project_folder, ENGINE_MODULES_FILE), encoding="utf-8-sig") as file:
+            lines = [line.partition("#")[0].strip() for line in file]
+    except FileNotFoundError:
+        return []
+    return [line for line in lines if line]
 
 
 # Correcting optimized variables
@@ -110,9 +161,27 @@ def corrected_symbols(original, folder):
         if (made.st_size, made.st_mtime_ns) == (built.st_size, built.st_mtime_ns):
             return copy
 
-    with open(original, "rb") as file:
-        data = bytearray(file.read())
-    if not data.startswith(b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, ".gitignore"), "w", encoding="utf-8") as file:
+        file.write("*\n")
+    partial = copy + ".partial"
+    try:
+        shutil.copyfile(original, partial)
+        # Mapped, not read: the PDBs of large engine modules exceed a gigabyte.
+        with open(partial, "r+b") as file, mmap.mmap(file.fileno(), 0) as data:
+            correct_symbols(data)
+        os.utime(partial, ns=(built.st_atime_ns, built.st_mtime_ns))
+        os.replace(partial, copy)
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+    return copy
+
+
+def correct_symbols(data):
+    """Applies the corrections to `data`, the writable contents of a PDB."""
+    signature = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
+    if data[: len(signature)] != signature:
         raise ValueError("unknown PDB format")
     block_size, _, _, directory_size, _, map_block = struct.unpack_from("<6I", data, 32)
 
@@ -150,19 +219,9 @@ def corrected_symbols(original, folder):
         position = modules.index(b"\0", modules.index(b"\0", position + 64) + 1) + 1
         position = (position + 3) & ~3
 
-    os.makedirs(folder, exist_ok=True)
-    with open(os.path.join(folder, ".gitignore"), "w", encoding="utf-8") as file:
-        file.write("*\n")
-    partial = copy + ".partial"
-    with open(partial, "wb") as file:
-        file.write(data)
-    os.utime(partial, ns=(built.st_atime_ns, built.st_mtime_ns))
-    os.replace(partial, copy)
-    return copy
-
 
 def add_module(target, path, folder):
-    original = os.path.splitext(path)[0] + ".pdb"
+    original = symbols_path(path)
     try:
         module = target.AddModule(path, None, None, corrected_symbols(original, folder))
         if module.IsValid() and module.GetNumCompileUnits():
@@ -173,26 +232,139 @@ def add_module(target, path, folder):
     return target.AddModule(path, None, None)
 
 
+def symbols_path(path):
+    return os.path.splitext(path)[0] + ".pdb"
+
+
+def set_symbol_readers(debugger, enabled):
+    for reader in SYMBOL_READERS:
+        action = "enable" if enabled else "disable"
+        debugger.HandleCommand("plugin %s symbol-file.%s" % (action, reader))
+
+
+def load_modules(target, paths):
+    """Adds modules that aren't in the target yet, with their symbols."""
+    for path in paths:
+        module = add_module(target, path, os.path.join(session["project"], SYMBOLS_FOLDER))
+        # Opens the PDB now, while its reader is still enabled.
+        module.GetNumCompileUnits()
+        loaded_symbols.append(module)
+
+
+def find_engine_modules(names):
+    """The paths of the engine modules that have symbols, and what is wrong with the others."""
+    if not names:
+        return [], []
+    if not session.get("engine"):
+        return [], ["This debug scenario doesn't name the engine; refresh the project model."]
+    found = engine_modules(session["engine"], session["engine_manifest"], names)
+    paths, problems = [], []
+    for name in names:
+        path = found.get(name.lower())
+        if not path:
+            problems.append("No built engine module is called %s." % name)
+        elif not os.path.isfile(symbols_path(path)):
+            problems.append(
+                "%s has no symbols. For an engine from the Epic Games Launcher, add "
+                '"Editor symbols for debugging" in its options.' % name
+            )
+        elif path not in paths:
+            paths.append(path)
+    return paths, problems
+
+
 def unreal_project_symbols(debugger, command, context, result, _):
-    project_folder, manifest_name = shlex.split(command, posix=True)
+    arguments = shlex.split(command, posix=True)
+    project_folder, manifest_name = arguments[:2]
+    session.clear()
     modules = project_modules(project_folder, manifest_name)
     if not modules:
         # Without symbols no breakpoint would work, so keep LLDB's defaults.
         result.AppendMessage("No built project modules found; loading all symbols.")
         return
+    session["project"] = project_folder
+    if len(arguments) >= 4:
+        session["engine"], session["engine_manifest"] = arguments[2:4]
     debugger.HandleCommand("settings set target.preload-symbols false")
     target = context.GetTarget() or debugger.GetSelectedTarget()
-    project_symbols.clear()
-    for path in modules:
-        module = add_module(target, path, os.path.join(project_folder, SYMBOLS_FOLDER))
-        # Opens the PDB now, while its reader is still enabled.
-        module.GetNumCompileUnits()
-        project_symbols.append(module)
-    for reader in ("native-pdb", "pdb"):
-        debugger.HandleCommand("plugin disable symbol-file." + reader)
+    engine_paths, problems = find_engine_modules(chosen_engine_modules(project_folder))
+    loaded_symbols.clear()
+    load_modules(target, modules + engine_paths)
+    set_symbol_readers(debugger, False)
+    for problem in problems:
+        result.AppendMessage(problem)
     result.AppendMessage(
-        "Loaded symbols for %d project modules; engine frames show names only." % len(modules)
+        "Loaded symbols for %d project and %d engine modules; other engine frames show names "
+        "only. To step into an engine module, enter: unreal_engine_symbols <module>"
+        % (len(modules), len(engine_paths))
     )
+
+
+def module_in_target(target, path):
+    wanted = os.path.basename(path).lower()
+    for module in target.module_iter():
+        if (module.GetFileSpec().GetFilename() or "").lower() == wanted:
+            return module
+    return None
+
+
+def add_symbols(debugger, module, path):
+    """Gives a module that is already in the target its symbols."""
+    folder = os.path.join(session["project"], SYMBOLS_FOLDER)
+    symbols = symbols_path(path)
+    try:
+        symbols = corrected_symbols(symbols, folder)
+    except (OSError, ValueError, IndexError, struct.error) as error:
+        print("Using the original symbols of %s: %s" % (path, error))
+    # The path LLDB has for the module, which can differ from ours in case.
+    loaded = module.GetFileSpec().fullpath
+    # LLDB treats a backslash as an escape character.
+    quoted = tuple(name.replace("\\", "/") for name in (loaded, symbols))
+    output = lldb.SBCommandReturnObject()
+    command = 'target symbols add -s "%s" "%s"' % quoted
+    debugger.GetCommandInterpreter().HandleCommand(command, output)
+    if not output.Succeeded() or not module.GetNumCompileUnits():
+        return (output.GetError() or "").strip() or "LLDB could not read its symbols"
+    loaded_symbols.append(module)
+    return None
+
+
+def unreal_engine_symbols(debugger, command, context, result, _):
+    """Loads the symbols of engine modules, to step into them: unreal_engine_symbols Engine"""
+    names = shlex.split(command, posix=True)
+    if not names:
+        result.SetError("Name one or more engine modules, such as: unreal_engine_symbols Engine")
+        return
+    if not session:
+        result.SetError(
+            "Nothing to add: this session loads all symbols, or isn't a UE: Debug scenario."
+        )
+        return
+    target = context.GetTarget() or debugger.GetSelectedTarget()
+    paths, problems = find_engine_modules(names)
+    loaded = []
+    set_symbol_readers(debugger, True)
+    try:
+        for path in paths:
+            module = module_in_target(target, path)
+            if not module:
+                load_modules(target, [path])
+            elif not module.GetNumCompileUnits():
+                problem = add_symbols(debugger, module, path)
+                if problem:
+                    problems.append("%s: %s" % (path, problem))
+                    continue
+            loaded.append(os.path.basename(path))
+    finally:
+        # Even after an error, or LLDB would read every module loaded from here on.
+        set_symbol_readers(debugger, False)
+    if loaded:
+        result.AppendMessage(
+            "Symbols are loaded for %s. To load them in every session, list the module in %s."
+            % (", ".join(loaded), ENGINE_MODULES_FILE.replace("\\", "/"))
+        )
+    if problems:
+        result.SetError("\n".join(problems))
 
 
 # Reading memory
@@ -230,13 +402,13 @@ def address_of(value):
 
 # Types
 
-project_symbols = []
+loaded_symbols = []
 
 
 def symbol_modules(value):
     """Modules to look types up in; searching every engine module is slow."""
     module = value.GetFrame().GetModule()
-    return ([module] if module.IsValid() else []) + project_symbols
+    return ([module] if module.IsValid() else []) + loaded_symbols
 
 
 def find_named_type(value, name):
@@ -721,9 +893,8 @@ def __lldb_init_module(debugger, _):
     # NVIDIA's shader compiler exports the function this feature puts a breakpoint
     # on, and calls it for every shader, so the editor all but stops while loading.
     debugger.HandleCommand("settings set plugin.jit-loader.gdb.enable off")
-    debugger.HandleCommand(
-        "command script add -f %s.unreal_project_symbols unreal_project_symbols" % __name__
-    )
+    for command in ("unreal_project_symbols", "unreal_engine_symbols"):
+        debugger.HandleCommand("command script add -f %s.%s %s" % (__name__, command, command))
 
     def add(kind, function, pattern):
         debugger.HandleCommand(

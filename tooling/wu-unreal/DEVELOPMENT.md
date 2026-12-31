@@ -64,6 +64,10 @@ this work.
 - **LLDB cannot read locals held in half of an XMM register**, and MSVC describes
   parameters twice in optimized code. That is why the script corrects a copy of
   the PDB. LLDB's scripted frame providers were tried first and crashed.
+- **DebugGame has its own editor executable** in Unreal Engine 5,
+  `UnrealEditor-Win64-DebugGame.exe`. The Development one ignores `-debug` and loads the
+  project's Development modules. The engine's modules are listed in
+  `UnrealEditor.modules` for both.
 - **clangd shows 0% for a couple of minutes** on opening a project it has already
   indexed. It is loading the saved index, not starting again.
 - **Release tags must not start with `v`**, which starts the release workflow.
@@ -77,7 +81,8 @@ this work.
   later stops skip the request. Calling `activate_window` on every stop, and
   returning early in `activate` (`crates/gpui_windows/src/window.rs`) when
   `GetForegroundWindow()` is already this window, should fix it.
-- **Not tried yet:** the `DebugGame` scenario, and a source build of the engine
-  with the current debugger script.
+- **Not tried yet in a running editor:** the `DebugGame` scenario, a source build of
+  the engine, and `unreal_engine_symbols`. The last was checked in LLDB 22 on Linux,
+  with small DLLs made by `clang-cl` and `lld-link`, without running them.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.
