@@ -73,6 +73,13 @@ this work.
   Coding compile.", which the engine writes on the thread the compiler is waiting
   for. Read from the 5.9 source; if an engine changes that text, the save stops
   happening without an error.
+- **With several development builds of Wu open, only the first answers the CLI**, so
+  Live Coding saves only that one's files.
+- **A debug build reads its language files from the folder it is started in.** Started
+  in a checkout of an older branch, it shows no run buttons on automation tests.
+- **Some breakpoints never stop in Development builds**, because the code is
+  optimised. One on a function's only `UE_LOG` line moved to a closing brace that the
+  code skips; one on the opening brace worked.
 - **Release tags must not start with `v`**, which starts the release workflow.
 
 ## Open problems
@@ -80,8 +87,7 @@ this work.
 - **Indexing the engine for the first time is slow.** The index is not shared
   between projects or PCs. `--index project` skips engine `.cpp` files.
 - **Not tried yet:** the `DebugGame` scenario, and a source build of the engine
-  with the current debugger script. Also saving before Live Coding, coming forward
-  again after Windows refuses once, and running and debugging automation tests:
-  these were written without an Unreal Editor or a Windows build at hand.
+  with the current debugger script. Also coming forward again after Windows refuses
+  once.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.
