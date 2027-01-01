@@ -46520,10 +46520,18 @@ async fn test_renamed_unreal_property_offers_redirect(cx: &mut TestAppContext) {
     let config_path = EditorLspTestContext::root_path()
         .join("dir")
         .join("DefaultEngine.ini");
+    let project_config_path = EditorLspTestContext::root_path()
+        .join("dir")
+        .join("ProjectEngine.ini");
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.as_fake()
+        .insert_file(&project_config_path, b"to Width\n".to_vec())
+        .await;
     let (commands, mut received) = mpsc::unbounded();
     cx.lsp
         .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
             let config_path = config_path.clone();
+            let project_config_path = project_config_path.clone();
             move |params, _| {
                 let argument = params.arguments[0].clone();
                 let result = if params.command == "unreal.findPropertyRedirect" {
@@ -46534,13 +46542,18 @@ async fn test_renamed_unreal_property_offers_redirect(cx: &mut TestAppContext) {
                             "oldName": argument["oldName"],
                             "newName": argument["newName"],
                             "configPath": config_path,
+                            "projectConfigPath": project_config_path,
                             "classPath": "/Script/Game.Door",
                         })
                     }
                 } else {
                     let text = argument["text"].as_str().unwrap();
                     let new_name = argument["redirect"]["newName"].as_str().unwrap();
-                    serde_json::json!(format!("{text}to {new_name}\n"))
+                    if argument["onlyEarlier"] == true {
+                        serde_json::json!(text.replace("Width", new_name))
+                    } else {
+                        serde_json::json!(format!("{text}to {new_name}\n"))
+                    }
                 };
                 commands
                     .unbounded_send((params.command, argument))
@@ -46607,17 +46620,22 @@ async fn test_renamed_unreal_property_offers_redirect(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
         assert_eq!(offers(&mut cx), 0);
-        received.try_recv().expect("the redirect should be added");
-        let (text, is_dirty) = cx.update_workspace(|workspace, _, cx| {
-            let project = workspace.project().read(cx);
-            let path = project
-                .project_path_for_absolute_path(&config_path, cx)
-                .unwrap();
-            let buffer = project.get_open_buffer(&path, cx).unwrap().read(cx);
-            (buffer.text(), buffer.is_dirty())
-        });
-        assert_eq!(text, config);
-        assert!(is_dirty);
+        for _ in 0..2 {
+            received
+                .try_recv()
+                .expect("both configs should be looked at");
+        }
+        // The second rename finds nothing to change in the project's config.
+        for (path, expected) in [(&config_path, config), (&project_config_path, "to Size\n")] {
+            let (text, is_dirty) = cx.update_workspace(|workspace, _, cx| {
+                let project = workspace.project().read(cx);
+                let path = project.project_path_for_absolute_path(path, cx).unwrap();
+                let buffer = project.get_open_buffer(&path, cx).unwrap().read(cx);
+                (buffer.text(), buffer.is_dirty())
+            });
+            assert_eq!(text, expected);
+            assert!(is_dirty);
+        }
     }
 }
 

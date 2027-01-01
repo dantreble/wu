@@ -163,7 +163,8 @@ save it, and restart the Unreal Editor to load it.
 - It goes under `[CoreRedirects]` in the project's `Config/DefaultEngine.ini`, or in
   a project plugin's `Config/Default<Plugin>.ini`.
 - Unreal does not follow one redirect to the next. If `A` already redirects to the
-  old name, that redirect is changed to lead to the new one.
+  old name, that redirect is changed to lead to the new one. For a plugin's
+  property, that includes redirects in the project's `DefaultEngine.ini`.
 - A redirect away from the new name is removed, because Unreal would apply it to
   the renamed property too.
 - Renaming classes, structs, enums and functions does not offer a redirect.

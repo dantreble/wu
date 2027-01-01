@@ -42,12 +42,19 @@ pub struct PropertyRedirect {
     new_name: String,
     /// The config file the redirect belongs in. It may not exist.
     config_path: PathBuf,
+    /// The project's config, for a plugin's property. It may hold redirects from
+    /// before the plugin had its own.
+    project_config_path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AddRedirect {
     redirect: PropertyRedirect,
     text: String,
+    /// Changes earlier redirects without adding the new one, which another
+    /// config gets.
+    only_earlier: bool,
 }
 
 /// `None` if the renamed symbol is not a property that Unreal saves by name.
@@ -66,6 +73,7 @@ pub fn find(renamed: &Renamed) -> Option<PropertyRedirect> {
             old_name: old_name.to_string(),
             new_name: new_name.to_string(),
             config_path: place.config_path,
+            project_config_path: place.project_config_path,
         })
     })
 }
@@ -79,6 +87,7 @@ fn saved_name(name: &str) -> &str {
 struct Place {
     module: String,
     config_path: PathBuf,
+    project_config_path: Option<PathBuf>,
 }
 
 impl Place {
@@ -96,10 +105,18 @@ impl Place {
                     .map(|plugin| folder.join("Config").join(format!("Default{plugin}.ini")));
             }
             if name_of_file(folder, ".uproject").is_some() {
+                let project_config = folder.join("Config").join("DefaultEngine.ini");
+                let (config_path, project_config_path) = match plugin_config {
+                    Some(plugin_config) => (
+                        plugin_config,
+                        Some(project_config).filter(|path| path.is_file()),
+                    ),
+                    None => (project_config, None),
+                };
                 return Some(Self {
                     module: module?,
-                    config_path: plugin_config
-                        .unwrap_or_else(|| folder.join("Config").join("DefaultEngine.ini")),
+                    config_path,
+                    project_config_path,
                 });
             }
         }
@@ -118,7 +135,13 @@ fn name_of_file(folder: &Path, suffix: &str) -> Option<String> {
 
 /// The text of a config file with the redirect in it. Unreal does not follow one
 /// redirect to the next, so earlier ones to the old name now lead to the new one.
-pub fn add(AddRedirect { redirect, text }: &AddRedirect) -> String {
+pub fn add(
+    AddRedirect {
+        redirect,
+        text,
+        only_earlier,
+    }: &AddRedirect,
+) -> String {
     let PropertyRedirect {
         class_path,
         old_name,
@@ -128,6 +151,7 @@ pub fn add(AddRedirect { redirect, text }: &AddRedirect) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut in_section = false;
     let mut section_end = None;
+    let mut is_changed = false;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
@@ -139,11 +163,13 @@ pub fn add(AddRedirect { redirect, text }: &AddRedirect) -> String {
             // one away from the new name would take that property's values. Two
             // from the same name conflict.
             if existing.is_from(class_path, new_name) || existing.is_from(class_path, old_name) {
+                is_changed = true;
                 continue;
             }
             if existing.is_to(class_path, old_name) {
                 let range = existing.new_property;
                 line.replace_range(range, new_name);
+                is_changed = true;
             }
         }
         lines.push(line);
@@ -152,6 +178,16 @@ pub fn add(AddRedirect { redirect, text }: &AddRedirect) -> String {
         }
     }
 
+    if *only_earlier {
+        if !is_changed {
+            return text.clone();
+        }
+        let mut changed = lines.join("\n");
+        if text.ends_with('\n') {
+            changed.push('\n');
+        }
+        return changed;
+    }
     let added =
         format!("+{KEY}=(OldName=\"{class_path}.{old_name}\",NewName=\"{class_path}.{new_name}\")");
     match section_end {
@@ -277,6 +313,7 @@ mod tests {
             old_name: old_name.into(),
             new_name: new_name.into(),
             config_path: PathBuf::new(),
+            project_config_path: None,
         }
     }
 
@@ -284,6 +321,7 @@ mod tests {
         add(&AddRedirect {
             redirect: redirect(old_name, new_name),
             text: text.into(),
+            only_earlier: false,
         })
     }
 
@@ -331,6 +369,17 @@ mod tests {
             in_plugin.config_path,
             plugin.join("Config").join("DefaultDoors.ini")
         );
+        assert_eq!(in_plugin.project_config_path, None, "no such file");
+        let project_config = root.join("Config").join("DefaultEngine.ini");
+        fs::create_dir(root.join("Config")).unwrap();
+        fs::write(&project_config, "").unwrap();
+        let in_plugin = find_in(
+            &plugin.join("Source/DoorsEditor/Public/Door.h"),
+            "Size",
+            "Width",
+        )
+        .unwrap();
+        assert_eq!(in_plugin.project_config_path, Some(project_config));
 
         assert_eq!(find_in(&header, "Close", "Slam"), None, "a function");
         assert_eq!(find_in(&header, "Bare", "Plain"), None, "not reflected");
@@ -372,6 +421,29 @@ mod tests {
             ),
             format!("[coreredirects]\n+ClassRedirects=(X)\n{ADDED}\n[Other]\nX=1\n")
         );
+    }
+
+    #[test]
+    fn changes_only_earlier_redirects() {
+        let change = |text: &str| {
+            add(&AddRedirect {
+                redirect: redirect("B", "C"),
+                text: text.into(),
+                only_earlier: true,
+            })
+        };
+        assert_eq!(
+            change(
+                "[CoreRedirects]\n\
+                +PropertyRedirects=(OldName=\"Door.A\",NewName=\"Door.B\")\n\
+                +PropertyRedirects=(OldName=\"Door.C\",NewName=\"Door.D\")\n\n[Other]"
+            ),
+            "[CoreRedirects]\n\
+            +PropertyRedirects=(OldName=\"Door.A\",NewName=\"Door.C\")\n\n[Other]"
+        );
+        for unrelated in ["", "[Other]\nX=1", "[CoreRedirects]\n\n\n"] {
+            assert_eq!(change(unrelated), unrelated);
+        }
     }
 
     #[test]

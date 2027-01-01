@@ -101,6 +101,8 @@ struct PropertyRedirect {
     old_name: String,
     new_name: String,
     config_path: PathBuf,
+    /// Where earlier redirects to the old name may be, besides `config_path`.
+    project_config_path: Option<PathBuf>,
 }
 
 /// Offers to add a redirect to the project's config if a rename changed a
@@ -215,49 +217,57 @@ fn add_property_redirect(
     window.spawn(cx, async move |cx| {
         let shown = PropertyRedirect::deserialize(&redirect)?;
         let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
-        let buffer = project
-            .update(cx, |project, cx| {
-                match project.project_path_for_absolute_path(&shown.config_path, cx) {
-                    Some(path) => project.open_buffer(path, cx),
-                    None => project.open_local_buffer(&shown.config_path, cx),
-                }
-            })
-            .await?;
-        let changed = project
-            .update(cx, |project, cx| {
-                let text = buffer.read(cx).text();
-                project.lsp_store().update(cx, |lsp_store, cx| {
-                    let arguments = vec![serde_json::json!({ "redirect": redirect, "text": text })];
-                    let command = ADD_REDIRECT_COMMAND.to_string();
-                    lsp_store.execute_lsp_command(server_id, command, arguments, cx)
+        let mut changed = ProjectTransaction::default();
+        let configs = [
+            Some((&shown.config_path, false)),
+            shown.project_config_path.as_ref().map(|path| (path, true)),
+        ];
+        for (path, only_earlier) in configs.into_iter().flatten() {
+            let buffer = project
+                .update(cx, |project, cx| {
+                    match project.project_path_for_absolute_path(path, cx) {
+                        Some(path) => project.open_buffer(path, cx),
+                        None => project.open_local_buffer(path, cx),
+                    }
                 })
-            })
-            .await?;
-        let changed = changed
-            .and_then(|changed| Some(changed.as_str()?.to_string()))
-            .context("the Unreal language server did not add the redirect")?;
-        let diff = buffer
-            .read_with(cx, |buffer, cx| buffer.diff(changed, cx))
-            .await;
-        let transaction = buffer.update(cx, |buffer, cx| {
-            buffer.finalize_last_transaction();
-            buffer.start_transaction();
-            buffer.apply_diff(diff, cx);
-            let transaction_id = buffer.end_transaction(cx)?;
-            buffer.finalize_last_transaction();
-            buffer.get_transaction(transaction_id).cloned()
-        });
-        let mut added = ProjectTransaction::default();
-        added
-            .0
-            .extend(transaction.map(|transaction| (buffer, transaction)));
+                .await?;
+            let text = project
+                .update(cx, |project, cx| {
+                    let arguments = vec![serde_json::json!({
+                        "redirect": redirect,
+                        "text": buffer.read(cx).text(),
+                        "onlyEarlier": only_earlier,
+                    })];
+                    project.lsp_store().update(cx, |lsp_store, cx| {
+                        let command = ADD_REDIRECT_COMMAND.to_string();
+                        lsp_store.execute_lsp_command(server_id, command, arguments, cx)
+                    })
+                })
+                .await?
+                .and_then(|text| Some(text.as_str()?.to_string()))
+                .context("the Unreal language server did not add the redirect")?;
+            let diff = buffer
+                .read_with(cx, |buffer, cx| buffer.diff(text, cx))
+                .await;
+            let transaction = buffer.update(cx, |buffer, cx| {
+                buffer.finalize_last_transaction();
+                buffer.start_transaction();
+                buffer.apply_diff(diff, cx);
+                let transaction_id = buffer.end_transaction(cx)?;
+                buffer.finalize_last_transaction();
+                buffer.get_transaction(transaction_id).cloned()
+            });
+            if let Some(transaction) = transaction {
+                changed.0.insert(buffer, transaction);
+            }
+        }
         let title = t!(
             "Redirect: {old_name} → {new_name}",
             old_name = shown.old_name,
             new_name = shown.new_name
         )
         .to_string();
-        Editor::open_project_transaction(&editor, workspace, added, title, cx).await
+        Editor::open_project_transaction(&editor, workspace, changed, title, cx).await
     })
 }
 
