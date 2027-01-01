@@ -6,6 +6,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 - Fix Cmd+Delete not discarding a file diff in the git panel.
 - Reduce redraws in the agent chat.
+- Save Wu's edited files before an Unreal Engine Live Coding compile.
+- Add `wu --save-all` on Windows and Linux to save edited files from the command line.
+- Run and debug Unreal Engine automation tests from the editor.
+- Fix Wu sometimes staying behind other windows when the debugger stops.
 
 ## 1.7.0 - 2026-12-06
 
