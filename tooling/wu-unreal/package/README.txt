@@ -2,7 +2,8 @@ Wu with Unreal Engine support, for 64-bit Windows
 =================================================
 
 You need Unreal Engine, and the Visual Studio C++ tools it builds with.
-Wu downloads clangd and the CodeLLDB debugger the first time it needs them.
+Wu downloads the CodeLLDB debugger, and clangd if this package has no
+bin\clangd folder, the first time it needs them.
 
 1. Unzip this folder where you want to keep it.
 2. Run install.cmd. It installs the Unreal extension and adds the "bin" folder
