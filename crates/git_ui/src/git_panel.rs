@@ -8404,8 +8404,8 @@ impl GitPanel {
         let sha = entry.sha;
 
         let sha_string = entry.sha.to_string();
-        let sha_shared: SharedString = sha_string.clone().into();
-        let short_sha: SharedString = sha_string[..7.min(sha_string.len())].to_string().into();
+        let sha_shared: SharedString = sha_string.into();
+        let short_sha: SharedString = entry.sha.display_short().into();
         let tag_names = entry.tag_names;
 
         let (subject, author_name, author_email, timestamp): (

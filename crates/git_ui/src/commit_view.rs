@@ -130,9 +130,7 @@ pub(crate) fn open_file_at_commit(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let short_sha = commit_sha
-        .get(0..git::SHORT_SHA_LENGTH)
-        .unwrap_or(commit_sha);
+    let short_sha = git::display_short_sha(commit_sha);
     let file_name = path
         .file_name()
         .map(|name| name.to_string())
@@ -486,9 +484,7 @@ impl CommitView {
                         )
                     })
                     .context("project has no worktrees")?;
-                let short_sha = commit_sha
-                    .get(0..git::SHORT_SHA_LENGTH)
-                    .unwrap_or(&commit_sha);
+                let short_sha = git::display_short_sha(&commit_sha);
                 let file_name = file
                     .path
                     .file_name()
@@ -1336,7 +1332,7 @@ impl Item for CommitView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
+        let short_sha = git::display_short_sha(&self.commit.sha);
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
     }

@@ -585,7 +585,7 @@ impl CommitFile {
 
 impl CommitDetails {
     pub fn short_sha(&self) -> SharedString {
-        self.sha[..SHORT_SHA_LENGTH].to_string().into()
+        crate::display_short_sha(&self.sha).into()
     }
 }
 

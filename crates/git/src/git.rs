@@ -192,6 +192,16 @@ const SHA1_EMPTY_TREE_ID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const SHA256_EMPTY_TREE_ID: &str =
     "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
+/// Shortens the text of a commit id for display, as `r<revision>` for Subversion revisions.
+pub fn display_short_sha(sha: &str) -> String {
+    if let Ok(oid) = sha.parse::<Oid>()
+        && oid.svn_revision().is_some()
+    {
+        return oid.display_short();
+    }
+    sha.get(..SHORT_SHA_LENGTH).unwrap_or(sha).to_string()
+}
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct Oid {
     bytes: [u8; SHA256_BYTE_LENGTH],
@@ -461,6 +471,12 @@ mod tests {
         assert_eq!(oid.svn_revision(), Some(1234));
         assert_eq!(oid.display_short(), "r1234");
         assert!(oid.to_string().starts_with("1234ff"));
+        assert_eq!(display_short_sha(&oid.to_string()), "r1234");
+        assert_eq!(
+            display_short_sha("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+            "4b825dc"
+        );
+        assert_eq!(display_short_sha("HEAD"), "HEAD");
         assert_eq!(
             oid.to_string().parse::<Oid>().unwrap().svn_revision(),
             Some(1234)

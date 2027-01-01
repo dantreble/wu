@@ -340,10 +340,7 @@ impl BlameRenderer for GitBlameRenderer {
         )
         .render(window, cx);
 
-        let short_commit_id = sha
-            .get(..git::SHORT_SHA_LENGTH)
-            .map(|sha| sha.to_string().into())
-            .unwrap_or_else(|| sha.clone());
+        let short_commit_id = SharedString::from(git::display_short_sha(&sha));
         let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
         let absolute_timestamp = time_format::format_localized_timestamp(
             commit_time,
