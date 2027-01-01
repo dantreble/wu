@@ -9,8 +9,13 @@ public class WuSourceCodeAccess : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"Core",
+			"CoreUObject",
+			"Engine",
+			"Slate",
+			"SlateCore",
 			"SourceCodeAccess",
 			"Projects",
+			"UnrealEd",
 		});
 	}
 }

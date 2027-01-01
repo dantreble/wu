@@ -3,15 +3,16 @@
 Open a `.uproject` in Wu and get an Unreal workflow built for a text
 editor: engine discovery, clangd with UnrealBuildTool's compile
 database, build configurations as tasks, debugging, specifier
-completion, and "open in IDE" from the Unreal Editor.
+completion, Blueprint usages of C++ code, and "open in IDE" from the
+Unreal Editor.
 
 It comes in three pieces:
 
 | Piece | Where | What it does |
 | --- | --- | --- |
-| `unreal` extension | `extensions/unreal` | Completion and hover docs for `UCLASS`/`UPROPERTY`/`UFUNCTION`/`meta=(...)` specifiers (via `wu-unreal lsp`), reflection snippets (`uclass`, `uprop`, `ufunc`, `urpc`, `ulog`, …), and JSON schemas for `.uproject`/`.uplugin`. |
+| `unreal` extension | `extensions/unreal` | Completion and hover docs for `UCLASS`/`UPROPERTY`/`UFUNCTION`/`meta=(...)` specifiers (via `wu-unreal lsp`), Blueprint usages in Find All References, reflection snippets (`uclass`, `uprop`, `ufunc`, `urpc`, `ulog`, …), and JSON schemas for `.uproject`/`.uplugin`. |
 | `wu-unreal` helper | `tooling/wu-unreal` | Finds the engine, writes the project model (`.wu/tasks.json`, `.wu/debug.json`, `.wu/settings.json`, `.clangd`), generates `compile_commands.json`, opens Wu, and runs the specifier language server. |
-| `WuSourceCodeAccess` plugin | `tooling/wu-unreal/unreal-plugin` | Unreal Editor plugin: double-clicking a C++ class, "Open Source Code" and compile errors open in Wu, in the project's window. |
+| `WuSourceCodeAccess` plugin | `tooling/wu-unreal/unreal-plugin` | Unreal Editor plugin: double-clicking a C++ class, "Open Source Code" and compile errors open in Wu, in the project's window. It also opens Blueprints picked in Wu. |
 
 To change this code, start with `tooling/wu-unreal/DEVELOPMENT.md`.
 
@@ -57,6 +58,9 @@ up `compile_commands.json` when it lands. Later opens skip the database when no
 
 ### What clangd indexes
 
+This is about clangd's own index, which new projects do not use. The compile
+database still decides which files clangd can check when you open them.
+
 `--index` picks which `.cpp` files go into the compile database clangd
 indexes. Engine headers are always indexed through your includes, so
 go-to-declaration into the engine works with every scope.
@@ -81,8 +85,13 @@ precompiled-header wrappers the engine ships for each module. The only line
 clangd cannot resolve in those files is the final `#include "X.gen.cpp"`,
 because launcher installs do not include generated `.cpp` files.
 
-As in Unreal's unity builds, clangd indexes these files merged, about 384 KB at
-a time, so it reads the shared headers once per group instead of once per file.
+For an engine built from source, UnrealBuildTool lists the engine's files itself,
+and wu-unreal uses their flags as they are.
+
+As in Unreal's unity builds, clangd indexes the engine's files merged, about 384 KB
+at a time, so it reads the shared headers once per group instead of once per file.
+For an engine built from source this works on Windows only so far. Your own files
+are always indexed one by one.
 To stop clangd also indexing them one by one, setup adds a rule for that engine
 folder to your clangd user config (`%LOCALAPPDATA%\clangd\config.yaml` on
 Windows), after anything you already have there. Nothing is written to the
@@ -105,6 +114,56 @@ files are indexed, and clangd starts on them at your next edit or file open.
 `wu-unreal open --engine-folder` also shows the engine in the file tree. Its
 files use the project's clangd (`language_servers_for_folders`), so there is
 no second index in memory. That setting needs a Wu built from this fork.
+
+### wu's own index
+
+New projects use wu's own index instead of clangd's background index. It reads
+the code as text, as Rider does, instead of compiling every file. clangd still
+runs, but only compiles the files you open: it provides their errors and
+completion.
+
+`wu-unreal setup path/to/Game.uproject --indexer clangd` switches a project to
+clangd's index, and `--indexer wu` switches it back. Later setups keep the
+choice. Reopen the project after switching. wu's index needs clangd installed: if
+it is not when you set up a project, setup says so and uses clangd's index until
+you switch.
+
+The index covers every header and `.cpp` file in your project and the engine,
+except `ThirdParty` folders, whatever the `--index` scope. It answers symbol
+search and find references, go to implementation, and go to definition wherever
+clangd has not compiled the file yet or only knows the declaration. It is saved
+in wu's cache folder, the engine's part is shared between projects, and later
+opens only read files that changed.
+
+Reading text has limits:
+
+- Code in every `#if` branch is indexed, including branches your build skips.
+- References that cannot be told apart, such as calls through a template
+  parameter, are left in, so there can be a few too many.
+- Before clangd is ready, a call to an overloaded function can list every
+  overload that takes that many arguments.
+- Names built inside your own multi-line macros are not found.
+- Rename changes every use it is sure of, and says how many it left. Overloads
+  with the same name are renamed together. It refuses, and changes nothing, for
+  names declared in the engine or while the index is not ready.
+- Completion adds types that your file does not include yet, but not functions
+  or types inside a namespace. The quick fix covers those too.
+
+The index also adds missing includes. Completing a class adds its header, and
+errors about an unknown or incomplete type offer to include it. Private headers
+of other modules are never offered.
+
+When the header is in a module your project does not depend on, the same fix adds
+the module to `Build.cs`: to the public list for code other modules can include,
+otherwise to the private one, and under `Target.bBuildEditor` for editor modules
+used by a runtime module. It enables the module's plugin in the `.uproject` or
+`.uplugin` if needed. These files are saved right away, so undo does not reach
+them. The compile database is then refreshed, and until that finishes the new
+include shows as not found. Only your project's own files are changed.
+
+`wu-unreal index path/to/Game.uproject` builds the index and prints its size and
+time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or
+`--references FILE:LINE:COLUMN` to ask it directly.
 
 ### Engine discovery
 
@@ -134,6 +193,17 @@ engine and targets for one project.
 - `UE: Clean …`, `UE: Cook content`, `UE: Package (…, Shipping)`.
 - `UE: Refresh project model (compile_commands.json)`.
 
+**Automation tests**: a run button appears beside `IMPLEMENT_SIMPLE_AUTOMATION_TEST`,
+`DEFINE_SPEC` and Unreal's other test macros. It saves, builds the editor target,
+then runs that test, or all the tests of a spec, in a new editor and exits with its
+result. The same menu can debug it. Close an editor that has Live Coding on first,
+or the build fails.
+
+**Live Coding**: with the Unreal Editor plugin installed, files edited in the
+project's window are saved when a Live Coding compile starts, without formatting
+them. A file that also changed on disk is left alone, and the editor's log says so.
+The plugin runs `wu --save-all`, which needs a Wu built from this fork.
+
 Build output uses `-FromMsBuild`, so errors are `file(line): error …`.
 
 **Debugging** (`debugger: start`): `UE: Debug <Editor> (<Configuration>)`
@@ -151,8 +221,79 @@ builds, then launches the editor under CodeLLDB. On Windows it also:
 - shows the name and class of Unreal objects and pointers to them, the label of
   actors, and vectors, rotators and transforms on one line.
 
+To step into an engine module, or set breakpoints in it, load its symbols too. While
+the debugger is stopped, enter its name in the debug console:
+
+```
+unreal_engine_symbols Engine
+```
+
+This works for any engine or engine plugin module, and for several at once. To load
+modules in every session, list them in `.wu/debugger/engine-modules.txt`, one name per
+line. Each one adds to the debugger's memory use: loading `Engine` took it from about
+306 MB to 660 MB on a small project, and to 1.1 GB after some stepping. Its corrected
+symbols take as much disk space again. An engine from the Epic Games
+Launcher needs its "Editor symbols for debugging" option installed.
+
+Step Into skips members of arrays and smart pointers, and so any function they call,
+such as a sort predicate: set a breakpoint there instead. To stop skipping them, enter
+`settings set target.process.thread.step-avoid-regexp ^std::` in the debug console.
+
 Source paths are mapped so that breakpoints match: recent engines record files
 under `Z:\UEVFS` instead of their real folder.
+
+**Property redirects**: after you rename a `UPROPERTY`, Wu offers to add a
+redirect from its old name, so that assets and Blueprints saved before the rename
+keep their values. **Add Redirect** opens the change unsaved, like the rename:
+save it, and restart the Unreal Editor to load it.
+
+- It goes under `[CoreRedirects]` in the project's `Config/DefaultEngine.ini`, or in
+  a project plugin's `Config/Default<Plugin>.ini`.
+- Unreal does not follow one redirect to the next. If `A` already redirects to the
+  old name, that redirect is changed to lead to the new one. For a plugin's
+  property, that includes redirects in the project's `DefaultEngine.ini`.
+- A redirect away from the new name is removed, because Unreal would apply it to
+  the renamed property too.
+- Renaming classes, structs, enums and functions does not offer a redirect.
+
+**Blueprint usages**: Find All References on a `UCLASS`, `USTRUCT`, `UENUM`,
+`UFUNCTION` or `UPROPERTY` also lists the Blueprints that use it: child classes,
+calls, events, property reads and writes, event dispatchers and changed
+defaults. Selecting one opens it in Unreal at the graph node, starting Unreal if
+it is not running. Opening needs the plugin (install step 4) and a Wu built from
+this fork; in other builds the result opens as text.
+
+wu-unreal reads the saved assets itself, so Unreal does not have to run. It keeps
+nothing in memory between searches: what it read is in
+`.wu/blueprint-usages.jsonl`, and later searches only read assets that changed.
+The first search reads every asset, and the C++ results wait for it. Also:
+
+- Changes that are not saved in Unreal are missing.
+- Assets last saved before Unreal 4.12, or by a version newer than 5.9, cannot be
+  read. Wu shows how many were left out.
+- Actors placed in levels, and the values changed on them, are not searched.
+- Names changed through core redirects are found once the Blueprint is resaved.
+- From a use such as `Door->Open()` the type of `Door` is not known, so usages
+  of every `Open` in the project are listed. From the declaration, only its own.
+- For engine classes, child Blueprints are found only through classes your
+  project declares.
+
+**Generated code**: Find All References leaves out the `*.gen.cpp` and
+`*.generated.h` files that Unreal writes to `Intermediate`.
+
+**New classes** (`unreal: new class`, or **New Unreal Class…** on a folder in the
+project panel): pick a parent under Common Parents or search every Unreal class
+your project can derive from under All Parents, then enter a name without its
+prefix. The files come from the engine's own class templates and go where the
+Unreal Editor would put them: a header in `Public` has its source in the same
+folder under `Private`. The dialog starts in the folder you clicked, or the
+active file's. It shows both paths, and warns when the parent's module is not in
+your `Build.cs`.
+
+All Parents reads wu's own index, whichever indexer the project uses, so the
+first use on an engine that has none takes a minute or more. Close the dialog if
+you like; the index is finished anyway. The first class of a project without any
+C++ still has to come from the Unreal Editor, which creates the module too.
 
 **Settings** (merged into `.wu/settings.json`, your own keys win):
 `Binaries`, `Intermediate`, `DerivedDataCache` and `Saved` are hidden;
@@ -170,16 +311,15 @@ re-running it replaces its own entries and leaves yours alone.
 
 These need Wu itself to change, not an extension:
 
-- No Blueprint usages or Blueprint-aware find references.
 - No build-configuration dropdown in the toolbar: use the task picker.
-- `SaveAllOpenDocuments` before hot reload / Live Coding is not supported,
-  so save in Wu before compiling from the editor.
+- Live Coding does not save files in Wu while the editor is paused in the
+  debugger, because Unreal skips its hooks then.
 - Debugging MSVC builds goes through LLDB's PDB support, which is weaker than
   the Visual Studio debugger. Calling functions in watches (`Tags.Num()`) fails,
   and arrays and sets with inline allocators are not formatted.
 - In `Development` builds the compiler drops some variables entirely, and those
   show as unavailable. Use the `DebugGame` scenario to see them all.
-- On Windows, breakpoints and stepping work in your project's code, not in the
-  engine's. Engine frames in the call stack show names only, and those can be
-  the nearest exported function. To load all symbols, copy the debug scenario
-  under a label without `UE: ` and delete its `unreal_project_symbols` line.
+- On Windows, breakpoints and stepping work in your project's code and in the engine
+  modules you load symbols for. Frames of other engine modules show names only, and
+  those can be the nearest exported function. To load all symbols, copy the debug
+  scenario under a label without `UE: ` and delete its `unreal_project_symbols` line.

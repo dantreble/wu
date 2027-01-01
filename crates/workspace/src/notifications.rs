@@ -784,6 +784,14 @@ pub mod simple_message_notification {
             self
         }
 
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn simulate_primary_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+            if let Some(on_click) = self.primary_on_click.clone() {
+                on_click(window, cx);
+            }
+            self.dismiss(cx);
+        }
+
         pub fn secondary_message<S>(mut self, message: S) -> Self
         where
             S: Into<SharedString>,

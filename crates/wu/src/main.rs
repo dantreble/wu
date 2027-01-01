@@ -356,9 +356,20 @@ fn main() {
 
     let (open_listener, mut open_rx) = OpenListener::new();
 
-    let failed_single_instance_check = if *wu_env_vars::ZED_STATELESS
-        || *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
-    {
+    let failed_single_instance_check = if *wu_env_vars::ZED_STATELESS {
+        false
+    } else if *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev {
+        // Several development builds can run at once. The CLI reaches the first one.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if let Err(error) = crate::wu::listen_for_cli_connections(open_listener.clone()) {
+            log::info!("not listening for the CLI: {error:#}");
+        }
+
+        #[cfg(target_os = "windows")]
+        if !crate::wu::windows_only_instance::listen_if_first_instance(open_listener.clone()) {
+            log::info!("not listening for the CLI: another development build already is");
+        }
+
         false
     } else {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -632,6 +643,7 @@ fn main() {
         tab_switcher::init(cx);
         outline::init(cx);
         call_hierarchy::init(cx);
+        unreal_ui::init(cx);
         project_symbols::init(cx);
         project_panel::init(cx);
         outline_panel::init(cx);

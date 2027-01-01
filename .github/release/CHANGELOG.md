@@ -4,8 +4,20 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+- Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine.
+- Index new Unreal projects and their engine in about a minute, without compiling every file.
+- Add the module, and the plugin if needed, to an Unreal project along with a missing include.
 - Fix Cmd+Delete not discarding a file diff in the git panel.
 - Reduce redraws in the agent chat.
+- Leave Unreal's generated `.gen.cpp` and `.generated.h` files out of Find All References.
+- List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
+- Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
+- Highlight Unreal Engine specifiers in `UCLASS`, `UPROPERTY`, `UFUNCTION` and similar macros in C++.
+- Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.
+- Save Wu's edited files before an Unreal Engine Live Coding compile.
+- Add `wu --save-all` on Windows and Linux to save edited files from the command line.
+- Run and debug Unreal Engine automation tests from the editor.
+- Fix Wu sometimes staying behind other windows when the debugger stops.
 
 ## 1.7.0 - 2026-12-06
 

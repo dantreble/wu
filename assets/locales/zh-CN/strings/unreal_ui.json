@@ -1,0 +1,18 @@
+{
+  "All Parents": "所有父类",
+  "Choose a module": "选择模块",
+  "Choose a parent class, then enter a name": "选择父类，然后输入名称",
+  "Common Parents": "常用父类",
+  "Could not open the new class": "无法打开新建的类",
+  "Folder": "文件夹",
+  "New Unreal Class": "新建 Unreal 类",
+  "No common class matches. Try All Parents.": "没有匹配的常用类。请尝试“所有父类”。",
+  "Reading classes…": "正在读取类…",
+  "Reading the engine's code, once: {percent}%": "正在读取引擎代码（仅需一次）：{percent}%",
+  "Reading the project…": "正在读取项目…",
+  "Search parent classes…": "搜索父类…",
+  "There is no .uproject file in this window's folders": "此窗口的文件夹中没有 .uproject 文件",
+  "Unreal classes can only be created in projects on this computer": "只能在此计算机上的项目中创建 Unreal 类",
+  "wu-unreal is not installed, or not on PATH. The Unreal extension's README says how to install it.": "wu-unreal 未安装，或不在 PATH 中。请参阅 Unreal 扩展的 README 了解安装方法。",
+  "{count} classes": "{count} 个类"
+}

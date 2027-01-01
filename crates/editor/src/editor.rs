@@ -8058,6 +8058,14 @@ impl Editor {
 
         Some(cx.spawn_in(window, async move |editor, cx| {
             let project_transaction = rename.await?;
+            let redirect_offer = lsp_ext::offer_property_redirect(
+                editor.clone(),
+                workspace.clone(),
+                &old_name,
+                &new_name,
+                &project_transaction,
+                cx,
+            );
             Self::open_project_transaction(
                 &editor,
                 workspace,
@@ -8075,6 +8083,8 @@ impl Editor {
             editor.update(cx, |editor, cx| {
                 editor.refresh_document_highlights(cx);
             })?;
+            // The rename is done, whatever becomes of the redirect.
+            redirect_offer.await.log_err();
             Ok(())
         }))
     }
@@ -10310,6 +10320,13 @@ impl Editor {
                     };
 
                     for (buffer, (ranges, scroll_offset)) in new_selections_by_buffer {
+                        let row = ranges.first().map_or(0, |range| {
+                            buffer.read(cx).offset_to_point(range.start.0).row
+                        });
+                        if lsp_ext::open_blueprint_usage(workspace, &buffer, row, window, cx) {
+                            continue;
+                        }
+
                         let buffer_read = buffer.read(cx);
                         let (has_file, is_project_file) = if let Some(file) = buffer_read.file() {
                             (true, project::File::from_dyn(Some(file)).is_some())

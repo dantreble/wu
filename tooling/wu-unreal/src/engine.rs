@@ -110,16 +110,18 @@ impl Engine {
         }
     }
 
-    /// Debug editors are separate binaries; DebugGame reuses the
-    /// Development editor with `-debug`.
+    /// The editor to run for a configuration. In Unreal Engine 5, DebugGame has its
+    /// own executable, which is what makes it load the project's DebugGame modules.
     pub fn editor_executable(&self, platform: Platform, configuration: &str) -> PathBuf {
         let base = if self.major >= 5 {
             "UnrealEditor"
         } else {
             "UE4Editor"
         };
-        let name = if configuration == "Debug" {
-            format!("{base}-{}-Debug", platform.name())
+        let name = if configuration == "Debug"
+            || configuration == "DebugGame" && !self.debug_game_is_an_argument()
+        {
+            format!("{base}-{}-{configuration}", platform.name())
         } else {
             base.to_string()
         };
@@ -129,6 +131,22 @@ impl Engine {
             Platform::Mac => binaries.join(format!("{name}.app/Contents/MacOS/{name}")),
             Platform::Linux => binaries.join(name),
         }
+    }
+
+    /// The editor that prints its log to the terminal and returns an exit code there.
+    pub fn console_editor_executable(&self, platform: Platform, configuration: &str) -> PathBuf {
+        let editor = self.editor_executable(platform, configuration);
+        match (platform, editor.file_stem()) {
+            (Platform::Win64, Some(name)) => {
+                editor.with_file_name(format!("{}-Cmd.exe", name.to_string_lossy()))
+            }
+            _ => editor,
+        }
+    }
+
+    /// Unreal Engine 4 runs DebugGame as the Development editor with `-debug`.
+    pub fn debug_game_is_an_argument(&self) -> bool {
+        self.major < 5
     }
 
     /// Editor configurations available for this engine.
@@ -406,7 +424,7 @@ mod tests {
         assert!(
             engine
                 .editor_executable(Platform::Win64, "DebugGame")
-                .ends_with("Engine/Binaries/Win64/UnrealEditor.exe")
+                .ends_with("Engine/Binaries/Win64/UnrealEditor-Win64-DebugGame.exe")
         );
     }
 

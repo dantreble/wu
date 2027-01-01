@@ -8,7 +8,30 @@ const JSON_SERVER_ID: &str = "json-language-server";
 const UPROJECT_SCHEMA: &str = include_str!("../schemas/uproject.schema.json");
 const UPLUGIN_SCHEMA: &str = include_str!("../schemas/uplugin.schema.json");
 
+/// Set by `wu-unreal` on tasks that run an automation test.
+const DEBUG_SCENARIO_VARIABLE: &str = "WU_UNREAL_DEBUG_SCENARIO";
+
 struct UnrealExtension;
+
+/// Wu substitutes the test's name in the config when it starts the scenario.
+fn test_debug_scenario(scenario: &str, label: String) -> Option<zed::DebugScenario> {
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(scenario).ok()?;
+    config.remove("label");
+    let mut take = |key| match config.remove(key) {
+        Some(serde_json::Value::String(value)) => Some(value),
+        _ => None,
+    };
+    let adapter = take("adapter")?;
+    let build = take("build").map(zed::BuildTaskDefinition::ByName);
+    Some(zed::DebugScenario {
+        label,
+        adapter,
+        build,
+        config: serde_json::Value::Object(config).to_string(),
+        tcp_connection: None,
+    })
+}
 
 impl zed::Extension for UnrealExtension {
     fn new() -> Self {
@@ -51,6 +74,20 @@ impl zed::Extension for UnrealExtension {
             args,
             env: Default::default(),
         })
+    }
+
+    fn dap_locator_create_scenario(
+        &mut self,
+        _locator_name: String,
+        build_task: zed::TaskTemplate,
+        resolved_label: String,
+        _debug_adapter_name: String,
+    ) -> Option<zed::DebugScenario> {
+        let (_, scenario) = build_task
+            .env
+            .iter()
+            .find(|(name, _)| name == DEBUG_SCENARIO_VARIABLE)?;
+        test_debug_scenario(scenario, resolved_label)
     }
 
     /// Teaches Wu's JSON language server the `.uproject` and `.uplugin`

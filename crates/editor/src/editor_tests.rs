@@ -78,6 +78,7 @@ use workspace::{
     CloseActiveItem, CloseAllItems, CloseOtherItems, MultiWorkspace, NavigationEntry, OpenOptions,
     Pane, SplitDirection, ToolbarItemLocation, Workspace,
     item::{Item, ItemHandle, SaveOptions},
+    notifications::simple_message_notification::MessageNotification,
     register_project_item,
 };
 
@@ -46372,6 +46373,334 @@ async fn test_open_docs(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert_eq!(cx.opened_url(), Some(expected_url), "case {index}");
     }
+}
+
+#[gpui::test]
+async fn test_blueprint_usages_open_in_unreal(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            references_provider: Some(lsp::OneOf::Left(true)),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["unreal.openBlueprint".to_string()],
+                ..lsp::ExecuteCommandOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn ˇopen() {}\n");
+
+    let usages_path = EditorLspTestContext::root_path()
+        .join("dir")
+        .join("BP_Door.blueprint-usages");
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.as_fake()
+        .insert_file(
+            &usages_path,
+            b"BP_Door\n\nEventGraph\n  Calls open".to_vec(),
+        )
+        .await;
+    let usage = lsp::Location {
+        uri: lsp::Uri::from_file_path(&usages_path).unwrap(),
+        range: lsp::Range::new(lsp::Position::new(3, 8), lsp::Position::new(3, 12)),
+    };
+    let (opened, mut opened_arguments) = mpsc::unbounded();
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| {
+            opened
+                .unbounded_send(params.arguments)
+                .expect("test should be running");
+            async move { Ok(None) }
+        });
+    let expected = vec![serde_json::json!({ "path": usages_path, "line": 3 })];
+    let editors = |cx: &mut EditorLspTestContext| {
+        cx.update_workspace(|workspace, _, cx| {
+            workspace.items_of_type::<Editor>(cx).collect::<Vec<_>>()
+        })
+    };
+
+    // The only reference opens right away.
+    let only_usage = usage.clone();
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| {
+            let usage = only_usage.clone();
+            async move { Ok(Some(vec![usage])) }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.find_all_references(
+            &FindAllReferences {
+                always_open_multibuffer: false,
+                ..FindAllReferences::default()
+            },
+            window,
+            cx,
+        )
+    })
+    .expect("should request references")
+    .await
+    .expect("references request should succeed");
+    cx.run_until_parked();
+    assert_eq!(opened_arguments.try_recv().ok(), Some(expected.clone()));
+    assert_eq!(editors(&mut cx).len(), 1);
+
+    // Among others, it opens when selected in the results.
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |params, _| {
+            let usage = usage.clone();
+            async move {
+                Ok(Some(vec![
+                    lsp::Location {
+                        uri: params.text_document_position.text_document.uri,
+                        range: lsp::Range::new(lsp::Position::new(0, 3), lsp::Position::new(0, 7)),
+                    },
+                    usage,
+                ]))
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.find_all_references(&FindAllReferences::default(), window, cx)
+    })
+    .expect("should request references")
+    .await
+    .expect("references request should succeed");
+    cx.run_until_parked();
+    assert!(opened_arguments.try_recv().is_err());
+    let results = editors(&mut cx)
+        .into_iter()
+        .find(|editor| cx.update(|_, cx| !editor.read(cx).buffer().read(cx).is_singleton()))
+        .expect("references should open in a multibuffer");
+    results.update_in(&mut cx.cx.cx, |results, window, cx| {
+        let text = results.text(cx);
+        let offset = text.find("Calls open").expect("usage should be listed");
+        results.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+            selections.select_ranges([MultiBufferOffset(offset)..MultiBufferOffset(offset)])
+        });
+        results.open_excerpts(&OpenExcerpts, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(opened_arguments.try_recv().ok(), Some(expected));
+    assert_eq!(editors(&mut cx).len(), 2);
+}
+
+#[gpui::test]
+async fn test_renamed_unreal_property_offers_redirect(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new(
+        Language::new(
+            LanguageConfig {
+                name: "C++".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["h".to_string()],
+                    ..LanguageMatcher::default()
+                }
+                .into(),
+                ..LanguageConfig::default()
+            },
+            None,
+        ),
+        lsp::ServerCapabilities {
+            rename_provider: Some(lsp::OneOf::Left(true)),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![
+                    "unreal.findPropertyRedirect".to_string(),
+                    "unreal.addPropertyRedirect".to_string(),
+                ],
+                ..lsp::ExecuteCommandOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    // The file does not exist, and only the first redirect is in the editor by
+    // the time of the second.
+    let config_path = EditorLspTestContext::root_path()
+        .join("dir")
+        .join("DefaultEngine.ini");
+    let project_config_path = EditorLspTestContext::root_path()
+        .join("dir")
+        .join("ProjectEngine.ini");
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.as_fake()
+        .insert_file(&project_config_path, b"to Width\n".to_vec())
+        .await;
+    let (commands, mut received) = mpsc::unbounded();
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let config_path = config_path.clone();
+            let project_config_path = project_config_path.clone();
+            move |params, _| {
+                let argument = params.arguments[0].clone();
+                let result = if params.command == "unreal.findPropertyRedirect" {
+                    if argument["newName"] == "Local" {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!({
+                            "oldName": argument["oldName"],
+                            "newName": argument["newName"],
+                            "configPath": config_path,
+                            "projectConfigPath": project_config_path,
+                            "classPath": "/Script/Game.Door",
+                        })
+                    }
+                } else {
+                    let text = argument["text"].as_str().unwrap();
+                    let new_name = argument["redirect"]["newName"].as_str().unwrap();
+                    if argument["onlyEarlier"] == true {
+                        serde_json::json!(text.replace("Width", new_name))
+                    } else {
+                        serde_json::json!(format!("{text}to {new_name}\n"))
+                    }
+                };
+                commands
+                    .unbounded_send((params.command, argument))
+                    .expect("test should be running");
+                async move { Ok(Some(result)) }
+            }
+        });
+
+    async fn rename(cx: &mut EditorLspTestContext, new_name: &'static str) {
+        cx.set_state("\nint Wˇidth;\n");
+        cx.update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
+            .expect("rename should start")
+            .await
+            .expect("rename should be possible");
+        cx.update_editor(|editor, window, cx| {
+            let rename_editor = editor.pending_rename().unwrap().editor.clone();
+            rename_editor.update(cx, |editor, cx| editor.set_text(new_name, window, cx));
+        });
+        cx.set_request_handler::<lsp::request::Rename, _, _>(move |uri, params, _| async move {
+            let edit = lsp::TextEdit {
+                range: lsp::Range::new(lsp::Position::new(1, 4), lsp::Position::new(1, 9)),
+                new_text: params.new_name,
+            };
+            Ok(Some(lsp::WorkspaceEdit::new(
+                std::collections::HashMap::from_iter([(uri, vec![edit])]),
+            )))
+        });
+        cx.update_editor(|editor, window, cx| editor.confirm_rename(&ConfirmRename, window, cx))
+            .expect("rename should be confirmed")
+            .await
+            .expect("rename should succeed");
+        cx.run_until_parked();
+    }
+    let offers = |cx: &mut EditorLspTestContext| {
+        cx.update_workspace(|workspace, _, _| workspace.notification_ids().len())
+    };
+
+    rename(&mut cx, "Local").await;
+    assert_eq!(offers(&mut cx), 0);
+    received.try_recv().expect("the server should be asked");
+
+    for (new_name, config) in [("Size", "to Size\n"), ("Extent", "to Size\nto Extent\n")] {
+        rename(&mut cx, new_name).await;
+        let (command, argument) = received.try_recv().expect("the server should be asked");
+        assert_eq!(command, "unreal.findPropertyRedirect");
+        assert_eq!(argument["oldName"], "Width");
+        assert_eq!(
+            argument["files"],
+            serde_json::json!([{
+                "path": EditorLspTestContext::root_path().join("dir").join("file.h"),
+                "text": format!("\nint {new_name};\n"),
+                "rows": [1],
+            }])
+        );
+        assert_eq!(offers(&mut cx), 1);
+        assert!(received.try_recv().is_err(), "nothing changes unasked");
+
+        cx.update_workspace(|workspace, window, cx| {
+            let offer = workspace.notification_views().remove(0);
+            offer
+                .downcast::<MessageNotification>()
+                .unwrap()
+                .update(cx, |offer, cx| offer.simulate_primary_click(window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(offers(&mut cx), 0);
+        for _ in 0..2 {
+            received
+                .try_recv()
+                .expect("both configs should be looked at");
+        }
+        // The second rename finds nothing to change in the project's config.
+        for (path, expected) in [(&config_path, config), (&project_config_path, "to Size\n")] {
+            let (text, is_dirty) = cx.update_workspace(|workspace, _, cx| {
+                let project = workspace.project().read(cx);
+                let path = project.project_path_for_absolute_path(path, cx).unwrap();
+                let buffer = project.get_open_buffer(&path, cx).unwrap().read(cx);
+                (buffer.text(), buffer.is_dirty())
+            });
+            assert_eq!(text, expected);
+            assert!(is_dirty);
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_references_leave_out_unreal_generated_code(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            references_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn ˇopen() {}\n");
+
+    let dir = EditorLspTestContext::root_path().join("dir");
+    let generated = dir.join("Intermediate").join("UHT");
+    let paths = [
+        dir.join("Door.cpp"),
+        dir.join("Door.gen.cpp"),
+        generated.join("Door.gen.cpp"),
+        generated.join("Door.generated.h"),
+    ];
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.create_dir(&generated).await.unwrap();
+    for path in &paths {
+        fs.as_fake().insert_file(path, b"open();".to_vec()).await;
+    }
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| {
+            let locations = paths
+                .iter()
+                .map(|path| lsp::Location {
+                    uri: lsp::Uri::from_file_path(path).unwrap(),
+                    range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 4)),
+                })
+                .collect();
+            async move { Ok(Some(locations)) }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.find_all_references(&FindAllReferences::default(), window, cx)
+    })
+    .expect("should request references")
+    .await
+    .expect("references request should succeed");
+    cx.run_until_parked();
+
+    let mut listed = cx.update_workspace(|workspace, _, cx| {
+        let results = workspace
+            .items_of_type::<Editor>(cx)
+            .find(|editor| !editor.read(cx).buffer().read(cx).is_singleton())
+            .expect("references should open in a multibuffer");
+        let buffers = results.read(cx).buffer().read(cx).all_buffers();
+        buffers
+            .into_iter()
+            .filter_map(|buffer| {
+                let path = buffer.read(cx).file()?.path().clone();
+                Some(path.as_unix_str().to_string())
+            })
+            .collect::<Vec<_>>()
+    });
+    listed.sort();
+    // Outside Intermediate, the name alone doesn't make a file generated.
+    assert_eq!(listed, ["dir/Door.cpp", "dir/Door.gen.cpp"]);
 }
 
 #[gpui::test]

@@ -1,0 +1,6 @@
+{
+  "unreal::NewClass": {
+    "name": "新建类",
+    "description": "从父类创建 Unreal Engine 类。"
+  }
+}

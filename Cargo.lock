@@ -13347,6 +13347,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
 
 [[package]]
+name = "unreal_ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor",
+ "futures",
+ "fuzzy",
+ "gpui",
+ "i18n",
+ "language",
+ "lsp",
+ "menu",
+ "picker",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "smol",
+ "theme",
+ "theme_settings",
+ "ui",
+ "ui_input",
+ "util",
+ "which",
+ "workspace",
+ "wu_actions",
+]
+
+[[package]]
 name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -15879,6 +15908,7 @@ dependencies = [
  "tracing",
  "ui",
  "ui_prompt",
+ "unreal_ui",
  "url",
  "urlencoding",
  "util",
@@ -15902,11 +15932,13 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "memmap2",
  "serde",
  "serde_json",
  "serde_json_lenient",
  "snippet",
  "tempfile",
+ "url",
  "which",
  "windows-registry 0.6.1",
 ]

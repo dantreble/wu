@@ -3,8 +3,11 @@
 //! Writes the project model Wu needs: `.wu/tasks.json`, `.wu/debug.json`,
 //! `.wu/settings.json`, `.wu/unreal.json`, `.clangd` and `compile_commands.json`.
 
+use crate::clangd_proxy;
 use crate::engine::{Engine, Platform};
-use crate::engine_database::{CommandTemplate, copy_response_files, engine_entries};
+use crate::engine_database::{
+    CommandTemplate, copy_response_files, engine_entries, merge_source_build_entries,
+};
 use crate::engine_index;
 use crate::index_scope::{IndexScope, TargetExport, filter_entries, normalize_dir};
 use crate::project::{Project, Target, TargetKind};
@@ -29,17 +32,37 @@ pub struct SetupOptions {
     /// Which translation units go into the compile database clangd indexes.
     pub index_scope: IndexScope,
     pub quiet: bool,
+    /// Changes the project's indexer, or keeps it when `None`.
+    pub indexer: Option<Indexer>,
 }
+
+/// What answers questions about code outside the open files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Indexer {
+    /// wu's own index, which reads the code as text. clangd still compiles the
+    /// files you open.
+    Wu,
+    /// clangd's, which compiles every file.
+    Clangd,
+}
+
+/// Set on test tasks to the scenario that debugs the same test. The extension's
+/// debug locator returns it, since it cannot read files itself.
+const DEBUG_SCENARIO_VARIABLE: &str = "WU_UNREAL_DEBUG_SCENARIO";
 
 /// UnrealBuildTool's full output and the module graph live here; the
 /// project-root compile_commands.json is the scoped copy clangd reads.
-const DATABASE_DIR: &str = ".wu/compile-database";
-const DATABASE_FILE: &str = "compile_commands.json";
-const MODULES_FILE: &str = "modules.json";
-const SCOPE_FILE: &str = "scope";
+pub(crate) const DATABASE_DIR: &str = ".wu/compile-database";
+pub(crate) const DATABASE_FILE: &str = "compile_commands.json";
+pub(crate) const MODULES_FILE: &str = "modules.json";
+pub(crate) const SCOPE_FILE: &str = "scope";
 const DEBUGGER_SCRIPT: &str = ".wu/debugger/unreal_debugger.py";
 const HELD_BACK_MESSAGE: &str =
     "clangd indexes your project first; Wu adds the engine when that is done";
+
+const NO_CLANGD_MESSAGE: &str = "This project uses clangd's slower index, because clangd is not \
+     installed yet. Wu downloads it when you open a C++ file; after that, run \
+     `wu-unreal setup --indexer wu`";
 
 pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result<()> {
     let wu_dir = project.dir.join(".wu");
@@ -56,7 +79,12 @@ pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result
         &wu_dir.join("debug.json"),
         debug_scenarios(project, engine, options.platform),
     )?;
-    merge_settings(&wu_dir.join("settings.json"), &project_settings(engine))?;
+    let settings = wu_dir.join("settings.json");
+    let has_clangd = clangd_proxy::find_clangd().is_some();
+    if !choose_indexer(&settings, options.indexer, engine, has_clangd)? {
+        log(options, NO_CLANGD_MESSAGE);
+    }
+    merge_settings(&settings, &project_settings(engine))?;
     write_clangd_config(&project.dir)?;
     log(
         options,
@@ -97,14 +125,24 @@ fn update_compile_database(
         "{}\nengine-unity\nresponse-copies",
         options.index_scope.name()
     );
+    // Merging reads MSVC-style response files, which other platforms do not have.
+    let merge_source_build = engine.is_source_build && options.platform == Platform::Win64;
+    if merge_source_build {
+        scope_marker.push_str("\nsource-build-unity");
+    }
     let previous_scope = fs::read_to_string(&scope_file).unwrap_or_default();
     if full_is_fresh && previous_scope == scope_marker && is_fresh(project, &scoped) {
         // The rule lives outside the project, so it can go missing on its own.
-        if !engine.is_source_build && database_dir.join("engine").exists() {
+        let merged_dir = if engine.is_source_build {
+            "source-build"
+        } else {
+            "engine"
+        };
+        if database_dir.join(merged_dir).exists() {
             skip_background_index(&clangd_user_config()?, &engine.root)?;
         }
         log(options, "compile_commands.json is up to date");
-        if engine_index::add_engine_when_ready(&project.dir)? {
+        if engine_index::add_engine_when_ready(&project.dir)? && !uses_own_index(project) {
             log(options, HELD_BACK_MESSAGE);
         }
         return Ok(());
@@ -208,7 +246,38 @@ fn update_compile_database(
             entries.len()
         ),
     );
-    if engine_index::write_database(&project.dir, entries, merged)? {
+    if merge_source_build {
+        let result =
+            merge_source_build_entries(&entries, &engine.root, &database_dir.join("source-build"))
+                .and_then(|unity_entries| {
+                    if !unity_entries.is_empty() {
+                        skip_background_index(&clangd_user_config()?, &engine.root)?;
+                    }
+                    Ok(unity_entries)
+                });
+        match result {
+            Ok(unity_entries) => {
+                log(
+                    options,
+                    &format!(
+                        "Merged the engine files into {} for indexing",
+                        unity_entries.len()
+                    ),
+                );
+                merged = unity_entries;
+            }
+            // Without the rule clangd would index every file twice.
+            Err(error) => {
+                log(
+                    options,
+                    &format!("Indexing engine files one by one, which is slow: {error:#}"),
+                );
+                // Never matches, so the next setup tries again.
+                scope_marker.push_str("\nseparate");
+            }
+        }
+    }
+    if engine_index::write_database(&project.dir, entries, merged)? && !uses_own_index(project) {
         log(options, HELD_BACK_MESSAGE);
     }
     fs::write(&scope_file, scope_marker)?;
@@ -306,7 +375,87 @@ fn build_task(
         "-FromMsBuild".to_string(),
     ];
     args.extend(extra.iter().map(|arg| arg.to_string()));
-    task(label, &engine.build_script(platform), args, &project.dir)
+    let mut task = task(label, &engine.build_script(platform), args, &project.dir);
+    task["save"] = json!("all");
+    task
+}
+
+/// Tasks for the run buttons Wu shows beside Unreal's automation test macros, which
+/// it tags in `crates/grammars/src/cpp/runnables.scm`.
+fn automation_test_tasks(
+    project: &Project,
+    engine: &Engine,
+    platform: Platform,
+    target: &Target,
+) -> Vec<Value> {
+    let uproject = path_string(&project.uproject);
+    let mut tasks = Vec::new();
+    for configuration in ["Development", "DebugGame"] {
+        let build = build_task(
+            build_label(target, configuration),
+            engine,
+            platform,
+            &target.name,
+            configuration,
+            project,
+            &[],
+        );
+        let editor = engine.console_editor_executable(platform, configuration);
+        for (tag, filter) in [
+            ("unreal-automation-test", "^${ZED_CUSTOM_unreal_test}$"),
+            (
+                "unreal-automation-tests",
+                "StartsWith:${ZED_CUSTOM_unreal_test}",
+            ),
+        ] {
+            let mut args = vec![uproject.clone()];
+            if configuration == "DebugGame" && engine.debug_game_is_an_argument() {
+                args.push("-debug".into());
+            }
+            args.extend([
+                format!("-ExecCmds=Automation RunTests {filter};Quit"),
+                "-unattended".into(),
+                "-nopause".into(),
+                "-nosplash".into(),
+                "-log".into(),
+            ]);
+            if platform != Platform::Win64 {
+                args.push("-stdout".into());
+            }
+
+            let scenario = editor_scenario(
+                project,
+                engine,
+                platform,
+                target,
+                configuration,
+                String::new(),
+                &editor,
+                &args,
+            );
+            let mut task = build.clone();
+            task["label"] = json!(format!(
+                "{LABEL_PREFIX}Test ${{ZED_CUSTOM_unreal_test}} ({configuration})"
+            ));
+            task["command"] = json!(command_after(
+                build["command"].as_str().unwrap_or_default(),
+                &command_line(&editor, &args)
+            ));
+            task["tags"] = json!([tag]);
+            task["env"] = json!({ DEBUG_SCENARIO_VARIABLE: scenario.to_string() });
+            tasks.push(task);
+        }
+    }
+    tasks
+}
+
+/// Runs `next` only if `first` succeeds, and fails if either does.
+fn command_after(first: &str, next: &str) -> String {
+    if cfg!(windows) {
+        format!("{first}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; {next}")
+    } else {
+        format!("{first} && {next}")
+    }
 }
 
 fn task(label: String, command: &Path, args: Vec<String>, cwd: &Path) -> Value {
@@ -385,7 +534,7 @@ pub fn tasks(project: &Project, engine: &Engine, platform: Platform) -> Vec<Valu
             TargetKind::Editor => {
                 for configuration in engine.editor_configurations() {
                     let mut args = vec![uproject.clone()];
-                    if *configuration == "DebugGame" {
+                    if *configuration == "DebugGame" && engine.debug_game_is_an_argument() {
                         args.push("-debug".into());
                     }
                     tasks.push(task(
@@ -419,6 +568,10 @@ pub fn tasks(project: &Project, engine: &Engine, platform: Platform) -> Vec<Valu
             }
             TargetKind::Program => {}
         }
+    }
+
+    if let Some(target) = project.editor_target() {
+        tasks.extend(automation_test_tasks(project, engine, platform, target));
     }
 
     if !project.is_code_project() {
@@ -514,25 +667,48 @@ pub fn debug_scenarios(project: &Project, engine: &Engine, platform: Platform) -
         .iter()
         .map(|configuration| {
             let mut args = vec![path_string(&project.uproject)];
-            if *configuration == "DebugGame" {
+            if *configuration == "DebugGame" && engine.debug_game_is_an_argument() {
                 args.push("-debug".into());
             }
-            let mut scenario = json!({
-                "label": format!("{LABEL_PREFIX}Debug {} ({configuration})", target.name),
-                "adapter": "CodeLLDB",
-                "request": "launch",
-                "program": path_string(&engine.editor_executable(platform, configuration)),
-                "args": args,
-                "cwd": path_string(&project.dir),
-                "build": build_label(target, configuration),
-                "sourceMap": source_map(project, engine, platform),
-            });
-            if platform == Platform::Win64 {
-                scenario["preRunCommands"] = json!(debugger_commands(project, configuration));
-            }
-            scenario
+            editor_scenario(
+                project,
+                engine,
+                platform,
+                target,
+                configuration,
+                format!("{LABEL_PREFIX}Debug {} ({configuration})", target.name),
+                &engine.editor_executable(platform, configuration),
+                &args,
+            )
         })
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn editor_scenario(
+    project: &Project,
+    engine: &Engine,
+    platform: Platform,
+    target: &Target,
+    configuration: &str,
+    label: String,
+    program: &Path,
+    args: &[String],
+) -> Value {
+    let mut scenario = json!({
+        "label": label,
+        "adapter": "CodeLLDB",
+        "request": "launch",
+        "program": path_string(program),
+        "args": args,
+        "cwd": path_string(&project.dir),
+        "build": build_label(target, configuration),
+        "sourceMap": source_map(project, engine, platform),
+    });
+    if platform == Platform::Win64 {
+        scenario["preRunCommands"] = json!(debugger_commands(project, engine, configuration));
+    }
+    scenario
 }
 
 /// Recent Unreal versions record source files under a virtual root, so without
@@ -606,11 +782,17 @@ fn windows_sdk() -> Option<PathBuf> {
 }
 
 /// LLDB commands that load the project's symbols only, and Unreal formatters.
-fn debugger_commands(project: &Project, configuration: &str) -> Vec<String> {
+fn debugger_commands(project: &Project, engine: &Engine, configuration: &str) -> Vec<String> {
     let manifest = if configuration == "Development" {
         "UnrealEditor.modules".to_string()
     } else {
         format!("UnrealEditor-Win64-{configuration}.modules")
+    };
+    // DebugGame builds the project without optimization, but not the engine.
+    let engine_manifest = if configuration == "Debug" {
+        manifest.as_str()
+    } else {
+        "UnrealEditor.modules"
     };
     // LLDB treats a backslash as an escape character.
     let path = |path: &Path| path_string(path).replace('\\', "/");
@@ -620,8 +802,9 @@ fn debugger_commands(project: &Project, configuration: &str) -> Vec<String> {
             path(&project.dir.join(DEBUGGER_SCRIPT))
         ),
         format!(
-            "unreal_project_symbols \"{}\" {manifest}",
-            path(&project.dir)
+            "unreal_project_symbols \"{}\" {manifest} \"{}\" {engine_manifest}",
+            path(&project.dir),
+            path(&engine.root.join("Engine")),
         ),
     ]
 }
@@ -731,7 +914,8 @@ fn write_clangd_config(project_dir: &Path) -> Result<()> {
         // The user has their own; leave it alone.
         return Ok(());
     }
-    let mut added_flags = vec!["/U_MSVC_TRADITIONAL".to_string()];
+    // Without a compile database clangd takes `/U` for a file name.
+    let mut added_flags = vec!["-U_MSVC_TRADITIONAL".to_string()];
     if let Some(minor) = msvc_toolset_minor(&project_dir.join("compile_commands.json")) {
         // clang-cl claims MSVC 19.33 by default; Unreal static_asserts on newer.
         added_flags.push(format!("-fms-compatibility-version=19.{minor}"));
@@ -771,7 +955,7 @@ Diagnostics:
   MissingIncludes: None
 Completion:
   AllScopes: true
-  HeaderInsertion: Never
+  HeaderInsertion: IWYU
 Index:
   Background: Build
 ---
@@ -905,6 +1089,97 @@ pub fn merge_settings(path: &Path, ours: &Value) -> Result<()> {
     write_json(path, &settings)
 }
 
+/// Sets how the project starts clangd, which decides the indexer. Without a
+/// `choice`, a project that was never set up gets wu's indexer and others keep
+/// theirs. Returns false when a new project cannot have wu's.
+fn choose_indexer(
+    path: &Path,
+    choice: Option<Indexer>,
+    engine: &Engine,
+    has_clangd: bool,
+) -> Result<bool> {
+    let mut settings = match fs::read_to_string(path) {
+        Ok(contents) if !contents.trim().is_empty() => {
+            serde_json_lenient::from_str::<Value>(&contents)
+                .with_context(|| format!("parsing {}", path.display()))?
+        }
+        _ => Value::Object(Map::new()),
+    };
+    fill_missing(&mut settings, &json!({ "lsp": { "clangd": {} } }));
+    let Some(clangd) = settings
+        .pointer_mut("/lsp/clangd")
+        .and_then(Value::as_object_mut)
+    else {
+        bail!("{} has no usable lsp.clangd section", path.display());
+    };
+    let program = path_string(&std::env::current_exe()?);
+    let engine_root = path_string(&engine.root);
+    let binary = match (choice, clangd.get_mut("binary")) {
+        (Some(Indexer::Clangd), _) => project_settings(engine)
+            .pointer("/lsp/clangd/binary")
+            .cloned()
+            .unwrap_or_default(),
+        (None, Some(binary)) => {
+            let Some(arguments) = own_index_arguments(binary) else {
+                return Ok(true);
+            };
+            // The helper or the engine may have moved since.
+            if let Some(position) = arguments.iter().position(|argument| argument == "--engine")
+                && let Some(root) = arguments.get_mut(position + 1)
+            {
+                *root = json!(engine_root);
+            }
+            binary["path"] = json!(program);
+            binary.clone()
+        }
+        (Some(Indexer::Wu), _) if !has_clangd => bail!(
+            "wu's indexer still uses clangd for open files, and there is none on this PC. \
+             Open a C++ file in Wu once so that it downloads clangd, then run this again"
+        ),
+        (None, None) if !has_clangd => return Ok(false),
+        (Some(Indexer::Wu) | None, _) => json!({
+            "path": program,
+            "arguments": [
+                "clangd",
+                "--engine",
+                engine_root,
+                "--",
+                "--compile-commands-dir=.",
+                "--background-index=0",
+                // Unused, but setup would add it back.
+                "--background-index-priority=normal",
+                "-j=6",
+            ],
+        }),
+    };
+    clangd.insert("binary".into(), binary);
+    write_json(path, &settings)?;
+    Ok(true)
+}
+
+fn uses_own_index(project: &Project) -> bool {
+    fs::read_to_string(project.dir.join(".wu/settings.json"))
+        .ok()
+        .and_then(|contents| serde_json_lenient::from_str::<Value>(&contents).ok())
+        .and_then(|mut settings| {
+            own_index_arguments(settings.pointer_mut("/lsp/clangd/binary")?).map(|_| ())
+        })
+        .is_some()
+}
+
+/// The arguments in a `binary` setting that starts `wu-unreal clangd`.
+fn own_index_arguments(binary: &mut Value) -> Option<&mut Vec<Value>> {
+    let program = binary.get("path")?.as_str()?;
+    let name = program.rsplit(['/', '\\']).next()?;
+    if !name.starts_with("wu-unreal") && !name.starts_with("wu_unreal") {
+        return None;
+    }
+    binary
+        .get_mut("arguments")?
+        .as_array_mut()
+        .filter(|arguments| arguments.first().is_some_and(|first| first == "clangd"))
+}
+
 fn fill_missing(target: &mut Value, source: &Value) {
     match (target, source) {
         (Value::Object(target), Value::Object(source)) => {
@@ -987,6 +1262,78 @@ mod tests {
         (dir, project, engine)
     }
 
+    fn clangd_binary(path: &Path) -> Value {
+        let settings: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        settings
+            .pointer("/lsp/clangd/binary")
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn switches_indexers_and_keeps_other_settings() {
+        let (dir, _, engine) = fixture();
+        let path = dir.path().join("settings.json");
+        let defaults = project_settings(&engine);
+        fs::write(
+            &path,
+            r#"{"tab_size": 3, "lsp": {"clangd": {"settings": 1}}}"#,
+        )
+        .unwrap();
+        assert!(choose_indexer(&path, Some(Indexer::Wu), &engine, false).is_err());
+        choose_indexer(&path, Some(Indexer::Wu), &engine, true).unwrap();
+        merge_settings(&path, &defaults).unwrap();
+        let binary = clangd_binary(&path);
+        let arguments = binary["arguments"].as_array().unwrap();
+        assert_eq!(arguments[0], "clangd");
+        assert_eq!(arguments.len(), 8, "{arguments:?}");
+
+        choose_indexer(&path, Some(Indexer::Clangd), &engine, true).unwrap();
+        assert_eq!(
+            Some(&clangd_binary(&path)),
+            defaults.pointer("/lsp/clangd/binary")
+        );
+        // Set up before, so it stays on clangd's.
+        assert!(choose_indexer(&path, None, &engine, true).unwrap());
+        assert_eq!(
+            Some(&clangd_binary(&path)),
+            defaults.pointer("/lsp/clangd/binary")
+        );
+        let settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(settings["tab_size"], 3);
+        assert_eq!(settings.pointer("/lsp/clangd/settings"), Some(&json!(1)));
+    }
+
+    #[test]
+    fn new_projects_use_the_wu_indexer() {
+        let (dir, _, engine) = fixture();
+        let path = dir.path().join("settings.json");
+        assert!(!choose_indexer(&path, None, &engine, false).unwrap());
+        assert!(!path.exists());
+        assert!(choose_indexer(&path, None, &engine, true).unwrap());
+        assert_eq!(clangd_binary(&path)["arguments"][0], "clangd");
+
+        // A later setup follows a moved engine and helper, and keeps edits.
+        let moved = r#"{"lsp": {"clangd": {"binary": {
+            "path": "C:\\Old\\wu-unreal.exe",
+            "arguments": ["clangd", "--engine", "C:/Old", "--", "-j=2"]
+        }}}}"#;
+        fs::write(&path, moved).unwrap();
+        assert!(choose_indexer(&path, None, &engine, true).unwrap());
+        let binary = clangd_binary(&path);
+        assert_ne!(binary["path"], "C:\\Old\\wu-unreal.exe");
+        assert_eq!(
+            binary["arguments"],
+            json!([
+                "clangd",
+                "--engine",
+                path_string(&engine.root),
+                "--",
+                "-j=2"
+            ])
+        );
+    }
+
     #[test]
     fn finds_the_compiler_folder() {
         let command = r#""C:/VS/VC/Tools/MSVC/14.50.35717/bin/Hostx64/x64/cl.exe" @"C:/a.rsp""#;
@@ -1032,8 +1379,16 @@ mod tests {
         assert_eq!(debug.len(), 2);
         assert_eq!(debug[0]["build"], "UE: Build ShooterEditor (Development)");
         let commands = |scenario: &Value| scenario["preRunCommands"].to_string();
-        assert!(commands(&debug[0]).contains(" UnrealEditor.modules"));
-        assert!(commands(&debug[1]).contains(" UnrealEditor-Win64-DebugGame.modules"));
+        let engine_folder = path_string(&engine.root.join("Engine")).replace('\\', "/");
+        let engine_modules = format!("\\\"{engine_folder}\\\" UnrealEditor.modules");
+        assert!(commands(&debug[0]).contains(&format!(" UnrealEditor.modules {engine_modules}")));
+        assert!(commands(&debug[1]).contains(&format!(
+            " UnrealEditor-Win64-DebugGame.modules {engine_modules}"
+        )));
+        let program = |scenario: &Value| scenario["program"].as_str().unwrap().to_owned();
+        assert!(program(&debug[0]).ends_with("UnrealEditor.exe"));
+        assert!(program(&debug[1]).ends_with("UnrealEditor-Win64-DebugGame.exe"));
+        assert_eq!(debug[1]["args"].as_array().unwrap().len(), 1);
         assert!(!commands(&debug[0]).contains("\\\\"), "LLDB escapes");
         let folder = project.dir.file_name().unwrap().to_string_lossy();
         assert_eq!(
@@ -1044,6 +1399,37 @@ mod tests {
             debug[0]["sourceMap"]["Z:\\UEVFS\\Root"],
             path_string(&engine.root)
         );
+        let test = tasks
+            .iter()
+            .find(|task| task["tags"] == json!(["unreal-automation-test"]))
+            .unwrap();
+        assert_eq!(test["save"], "all");
+        let command = test["command"].as_str().unwrap();
+        let build_editor = tasks
+            .iter()
+            .find(|task| task["label"] == "UE: Build ShooterEditor (Development)")
+            .unwrap();
+        assert!(command.starts_with(build_editor["command"].as_str().unwrap()));
+        let filter = "-ExecCmds=Automation RunTests ^${ZED_CUSTOM_unreal_test}$;Quit";
+        assert!(command.contains("UnrealEditor-Cmd.exe' "), "{command}");
+        assert!(command.contains(&format!("'{filter}'")), "{command}");
+        let scenario: Value =
+            serde_json::from_str(test["env"][DEBUG_SCENARIO_VARIABLE].as_str().unwrap()).unwrap();
+        assert_eq!(scenario["build"], debug[0]["build"]);
+        assert_eq!(scenario["preRunCommands"], debug[0]["preRunCommands"]);
+        assert_eq!(scenario["args"][1], filter);
+        let debug_game_test = tasks
+            .iter()
+            .filter(|task| task["tags"] == json!(["unreal-automation-test"]))
+            .nth(1)
+            .unwrap();
+        let command = debug_game_test["command"].as_str().unwrap();
+        assert!(
+            command.contains("UnrealEditor-Win64-DebugGame-Cmd.exe' "),
+            "{command}"
+        );
+        assert!(!command.contains("'-debug'"), "{command}");
+
         let elsewhere = debug_scenarios(&project, &engine, Platform::Linux);
         assert!(elsewhere[0].get("preRunCommands").is_none());
     }
@@ -1168,6 +1554,7 @@ mod tests {
                     skip_compile_database: false,
                     index_scope: scope,
                     quiet: true,
+                    indexer: None,
                 },
             )
             .unwrap();
@@ -1269,7 +1656,7 @@ mod tests {
         let config = fs::read_to_string(dir.path().join(".clangd")).unwrap();
         assert!(config.contains("\n  Remove: ["), "{config}");
         assert!(
-            config.contains("\n  Add: [/U_MSVC_TRADITIONAL, -fms-compatibility-version=19.50]")
+            config.contains("\n  Add: [-U_MSVC_TRADITIONAL, -fms-compatibility-version=19.50]")
         );
         assert!(config.contains("\n  PathMatch: .*\\.generated\\.h\n"));
 
@@ -1289,6 +1676,7 @@ mod tests {
                 skip_compile_database: true,
                 index_scope: IndexScope::Dependencies,
                 quiet: true,
+                indexer: None,
             },
         )
         .unwrap();
@@ -1312,6 +1700,7 @@ mod tests {
                 skip_compile_database: true,
                 index_scope: IndexScope::Dependencies,
                 quiet: true,
+                indexer: None,
             },
         )
         .unwrap();
