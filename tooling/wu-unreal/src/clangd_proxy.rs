@@ -5,6 +5,7 @@
 //! nothing waits for clangd to compile the engine.
 
 mod rename;
+mod temporary_files;
 
 use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
@@ -26,6 +27,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
+use temporary_files::TemporaryFiles;
 use url::Url;
 
 /// How long clangd may take to improve on an answer the index already has. It
@@ -140,10 +142,21 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         .clangd
         .or_else(find_clangd)
         .context("clangd is not installed: open a C++ file with wu's own indexer off once, and wu downloads it")?;
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .args(&args.arguments)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::piped());
+    let temporary_files = TemporaryFiles::create();
+    match &temporary_files {
+        Ok(temporary_files) => {
+            for variable in ["TMPDIR", "TMP", "TEMP"] {
+                command.env(variable, &temporary_files.folder);
+            }
+        }
+        Err(error) => eprintln!("wu-unreal: clangd uses the shared temporary folder: {error:#}"),
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("starting {}", program.display()))?;
     let clangd_input = child.stdin.take().context("no pipe to clangd")?;
