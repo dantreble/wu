@@ -60,6 +60,9 @@ pub struct ProjectSettings {
     /// Other folders whose files use this folder's language servers.
     pub language_servers_for_folders: Vec<String>,
 
+    /// Languages whose language servers start when this folder opens.
+    pub start_language_servers_on_open: Vec<String>,
+
     /// Configuration for Debugger-related features
     pub dap: HashMap<DebugAdapterName, DapSettings>,
 
@@ -567,6 +570,10 @@ impl Settings for ProjectSettings {
                 .collect(),
             language_servers_for_folders: project
                 .language_servers_for_folders
+                .clone()
+                .unwrap_or_default(),
+            start_language_servers_on_open: project
+                .start_language_servers_on_open
                 .clone()
                 .unwrap_or_default(),
             global_lsp_settings: GlobalLspSettings {

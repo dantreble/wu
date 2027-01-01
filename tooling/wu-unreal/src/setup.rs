@@ -816,6 +816,8 @@ pub fn project_settings(engine: &Engine) -> Value {
         // When the engine folder is open next to the project, its files use the
         // project's clangd, which has the compile database, instead of a second one.
         "language_servers_for_folders": [path_string(&engine.root.join("Engine"))],
+        // Otherwise indexing and symbol search wait until a C++ file is open.
+        "start_language_servers_on_open": ["C++"],
         // clangd otherwise uses a compile database only for files under its folder,
         // and the engine is outside the project.
         // clangd's default low priority all but stalls indexing on Windows. Each

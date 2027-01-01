@@ -64,6 +64,13 @@ pub struct ProjectSettingsContent {
     /// Default: []
     pub language_servers_for_folders: Option<Vec<String>>,
 
+    /// Languages whose language servers start when this folder opens, rather
+    /// than with the first file in that language. Project-wide features such as
+    /// symbol search then work right away.
+    ///
+    /// Default: []
+    pub start_language_servers_on_open: Option<Vec<String>>,
+
     pub terminal: Option<ProjectTerminalSettingsContent>,
 
     /// Configuration for Debugger-related features
@@ -80,7 +87,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        language_servers_for_folders, terminal, load_direnv, git_hosting_providers,
+        language_servers_for_folders, start_language_servers_on_open, terminal, load_direnv, git_hosting_providers,
     },
     defaults: { lsp, dap },
 });

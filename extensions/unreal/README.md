@@ -135,6 +135,11 @@ clangd has not compiled the file yet or only knows the declaration. It is saved
 in wu's cache folder, the engine's part is shared between projects, and later
 opens only read files that changed.
 
+Indexing starts when the project opens, once you trust it, and not with the first
+C++ file: setup puts C++ in `start_language_servers_on_open`, which needs a Wu built
+from this fork. Set it to `[]` in `.wu/settings.json` to save the memory until you
+open C++.
+
 Reading text has limits:
 
 - Code in every `#if` branch is indexed, including branches your build skips.
