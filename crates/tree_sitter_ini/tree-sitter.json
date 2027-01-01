@@ -1,0 +1,17 @@
+{
+  "grammars": [
+    {
+      "name": "ini",
+      "camelcase": "Ini",
+      "scope": "source.ini",
+      "path": ".",
+      "file-types": ["ini"]
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "license": "GPL-3.0-or-later",
+    "description": "INI grammar with Unreal Engine's config syntax",
+    "links": { "repository": "https://github.com/dantreble/wu" }
+  }
+}
