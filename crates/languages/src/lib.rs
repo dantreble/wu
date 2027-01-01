@@ -141,6 +141,10 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
             ..Default::default()
         },
         LanguageInfo {
+            name: "hlsl",
+            ..Default::default()
+        },
+        LanguageInfo {
             name: "json",
             adapters: vec![json_lsp_adapter.clone(), node_version_lsp_adapter],
             context: Some(json_context_provider.clone()),
@@ -440,6 +444,103 @@ mod tests {
         assert_eq!(highlighted("attribute"), ["width"]);
         assert_eq!(highlighted("string"), [r#""24""#]);
         assert_eq!(highlighted("comment"), ["<!-- icon -->"]);
+    }
+
+    #[test]
+    fn unreal_shader_files_are_highlighted_as_hlsl() {
+        let language = crate::language("hlsl", tree_sitter_hlsl::LANGUAGE_HLSL.into());
+        for suffix in ["usf", "ush"] {
+            assert!(language.path_suffixes().contains(&suffix.to_string()));
+        }
+        let names = [
+            "attribute",
+            "comment",
+            "constant.builtin",
+            "function",
+            "function.builtin",
+            "keyword",
+            "keyword.control",
+            "keyword.preproc",
+            "number",
+            "property",
+            "string",
+            "type",
+            "type.builtin",
+            "variable",
+        ];
+        language.set_theme(&SyntaxTheme::new_test(
+            names.map(|name| (name, Hsla::default())),
+        ));
+        let grammar = language.grammar().expect("hlsl grammar");
+        let text = r#"
+#include "/Engine/Public/Platform.ush"
+// Bones
+RWStructuredBuffer<float4> Bones : register(u0);
+SamplerState BoneSampler;
+groupshared uint Shared[64];
+struct FVertex { nointerpolation float4 Position : SV_POSITION; };
+
+[numthreads(8, 8, 1)]
+void MainCS(in uint3 Id : SV_DispatchThreadID, inout half3x4 Pose)
+{
+    [unroll]
+    for (uint i = 0; i < NUM_BONES; ++i)
+    {
+        Bones[i] = Blend(lerp(Bones[i], float4(0, 0, 0, 1), 0.5f), Id.x);
+    }
+    BRANCH if (Id.x > 0)
+    {
+        float3 A = Pose[0].xyz;
+    }
+    discard;
+}
+"#;
+        let highlighted = |name: &str| {
+            let id = grammar.highlight_id_for_name(name).expect(name);
+            language
+                .highlight_text(&Rope::from(text), 0..text.len())
+                .filter(|(_, highlight)| *highlight == id)
+                .map(|(range, _)| &text[range])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            highlighted("type.builtin"),
+            [
+                "RWStructuredBuffer",
+                "float4",
+                "SamplerState",
+                "uint",
+                "float4",
+                "void",
+                "uint3",
+                "half3x4",
+                "uint",
+                "float4",
+                "float3",
+            ]
+        );
+        assert_eq!(highlighted("type"), ["FVertex"]);
+        assert_eq!(
+            highlighted("attribute"),
+            [
+                "register",
+                "SV_POSITION",
+                "numthreads",
+                "SV_DispatchThreadID",
+                "unroll",
+                "BRANCH",
+            ]
+        );
+        assert_eq!(
+            highlighted("keyword"),
+            ["groupshared", "struct", "nointerpolation", "in", "inout",]
+        );
+        assert_eq!(highlighted("keyword.control"), ["for", "if", "discard"]);
+        assert_eq!(highlighted("keyword.preproc"), ["#include"]);
+        assert_eq!(highlighted("function"), ["MainCS", "Blend"]);
+        assert_eq!(highlighted("function.builtin"), ["lerp"]);
+        assert_eq!(highlighted("constant.builtin"), ["NUM_BONES"]);
+        assert_eq!(highlighted("comment"), ["// Bones"]);
     }
 
     #[gpui::test]
