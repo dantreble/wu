@@ -21,15 +21,18 @@ pub(crate) struct SolutionFolder {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SolutionFilter {
-    globs: Vec<String>,
-    shown: GlobSet,
+    show: Option<Vec<String>>,
+    hide: Vec<String>,
+    /// `None` shows everything that is not hidden.
+    shown: Option<GlobSet>,
+    hidden: GlobSet,
     /// The folders on the way to something shown.
     parents: GlobSet,
 }
 
 impl PartialEq for SolutionFilter {
     fn eq(&self, other: &Self) -> bool {
-        self.globs == other.globs
+        self.show == other.show && self.hide == other.hide
     }
 }
 
@@ -38,13 +41,14 @@ impl Settings for SolutionViewSettings {
         let Some(solution_view) = content.project.solution_view.clone() else {
             return Self::default();
         };
+        let hide = solution_view.hide.unwrap_or_default();
         Self {
-            root: SolutionFolder::new(solution_view.name, solution_view.show),
+            root: SolutionFolder::new(solution_view.name, solution_view.show, &hide),
             folders: solution_view
                 .folders
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(path, folder)| (path, SolutionFolder::new(folder.name, folder.show)))
+                .map(|(path, folder)| (path, SolutionFolder::new(folder.name, folder.show, &hide)))
                 .collect(),
         }
     }
@@ -57,18 +61,20 @@ impl SolutionViewSettings {
 }
 
 impl SolutionFolder {
-    fn new(name: Option<String>, show: Option<Vec<String>>) -> Self {
+    fn new(name: Option<String>, show: Option<Vec<String>>, hide: &[String]) -> Self {
         Self {
             name,
-            filter: show.map(SolutionFilter::new),
+            filter: (show.is_some() || !hide.is_empty())
+                .then(|| SolutionFilter::new(show, hide.to_vec())),
         }
     }
 }
 
 impl SolutionFilter {
-    fn new(globs: Vec<String>) -> Self {
-        let parents = globs
+    fn new(show: Option<Vec<String>>, hide: Vec<String>) -> Self {
+        let parents = show
             .iter()
+            .flatten()
             .flat_map(|glob| {
                 glob.match_indices('/')
                     .map(|(index, _)| glob[..index].to_string())
@@ -77,19 +83,27 @@ impl SolutionFilter {
             .filter(|parent| !parent.is_empty() && !parent.contains("**"))
             .collect::<Vec<_>>();
         Self {
-            shown: glob_set(&globs),
+            shown: show.as_deref().map(glob_set),
+            hidden: glob_set(&hide),
             parents: glob_set(&parents),
-            globs,
+            show,
+            hide,
         }
     }
 
     pub fn shows(&self, entry: &Entry, snapshot: &Snapshot) -> bool {
         let path: &RelPath = &entry.path;
-        if path.is_empty()
-            || path
-                .ancestors()
-                .any(|path| self.shown.is_match(path.as_unix_str()))
-        {
+        if path.is_empty() {
+            return true;
+        }
+        let matches = |globs: &GlobSet| {
+            path.ancestors()
+                .any(|path| globs.is_match(path.as_unix_str()))
+        };
+        if matches(&self.hidden) {
+            return false;
+        }
+        if self.shown.as_ref().is_none_or(matches) {
             return true;
         }
         entry.is_dir()

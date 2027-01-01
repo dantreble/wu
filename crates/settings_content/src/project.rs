@@ -104,8 +104,11 @@ pub struct SolutionViewContent {
     /// The name to show instead of the folder's own.
     pub name: Option<String>,
     /// Globs of the files and folders to show, relative to this folder. A
-    /// folder is shown with everything in it.
+    /// folder is shown with everything in it, except what `hide` matches.
     pub show: Option<Vec<String>>,
+    /// Globs of the files and folders to leave out, such as `**/*.bak`. They
+    /// apply to the folders listed below too.
+    pub hide: Option<Vec<String>>,
     /// Other folders to list under this one, such as an engine or a library.
     /// Each is read as you expand it and is left out of file search. Paths are
     /// absolute or relative to this folder.

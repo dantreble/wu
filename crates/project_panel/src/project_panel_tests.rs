@@ -10999,6 +10999,7 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
     let settings = json!({ "solution_view": {
         "name": "Game",
         "show": ["*.uproject", "Config", "Content/Python", "Missing/Python", "Source"],
+        "hide": ["**/*.bak", "**/*.7z"],
         "folders": {
             path!("/engine"): { "name": "Engine 5.7", "show": ["Config", "Source"] },
             path!("/not-there"): {},
@@ -11023,7 +11024,7 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
         path!("/engine"),
         json!({
             "Binaries": { "big.dll": "" },
-            "Config": { "Base.ini": "" },
+            "Config": { "Base.ini": "", "Base.ini.BAK": "", "old.7z": "" },
             "Source": { "Runtime": { "Core": { "Core.h": "" }, "Engine": { "Actor.h": "" } } },
         }),
     )
@@ -11102,6 +11103,15 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
         ]
     );
     assert!(!engine_has("Source/Runtime/Core/Core.h", cx));
+
+    toggle_expand_dir(&panel, "engine/Config", cx);
+    let entries = visible_entries_as_strings(&panel, 0..30, cx);
+    assert!(entries.iter().any(|entry| entry.contains("Base.ini")));
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.contains("BAK") || entry.contains("7z"))
+    );
 
     let set_solution_view = |value: bool, cx: &mut VisualTestContext| {
         cx.update(|_, cx| {

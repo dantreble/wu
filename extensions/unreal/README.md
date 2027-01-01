@@ -133,6 +133,9 @@ The engine is read one folder at a time as you open it, so it costs little memor
 and it stays out of Ctrl+P and project search. Engine files use the project's clangd
 (`language_servers_for_folders`).
 
+Backups, patches, archives, logs and IDE settings inside those folders are left out
+too. `solution_view.hide` lists them.
+
 To show more, add to `solution_view.show` in `.wu/settings.json`, for example
 `"Tools"`. Setup adds its own entries back if you remove them. This needs a Wu built
 from this fork.

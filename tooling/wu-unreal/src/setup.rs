@@ -899,6 +899,13 @@ fn write_solution_view(path: &Path, project: &Project, engine: &Engine) -> Resul
                 "*.uproject", "Config", "Content/Python", "Platforms", "Plugins",
                 "Shaders", "Source",
             ],
+            // Left behind by other tools, inside the folders above.
+            "hide": [
+                "**/*.{bak,old,orig,rej,tmp,temp}",
+                "**/*.{patch,diff}",
+                "**/*.{7z,zip,rar,tar,gz,tgz}",
+                "**/*.{log,DotSettings,user,suo}",
+            ],
             "folders": folders,
         } }),
     );
@@ -1349,6 +1356,7 @@ mod tests {
         let show = view["show"].as_array().unwrap();
         assert_eq!(show.len(), 8);
         assert!(show.contains(&json!("Tools")) && show.contains(&json!("Source")));
+        assert_eq!(view["hide"].as_array().unwrap().len(), 4);
         let folders = view["folders"].as_object().unwrap();
         assert!(!folders.contains_key(old_engine));
         assert!(folders.contains_key("D:/Library"));
