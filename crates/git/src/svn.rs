@@ -5,7 +5,8 @@
 //! that, versioned changes start out staged, and unstaging a file puts it in the
 //! `ignore-on-commit` changelist, which TortoiseSVN also leaves out of commits by default.
 //! Unversioned files show up as untracked, and staging one runs `svn add`. Missing files
-//! are staged deletions that get `svn delete`d right before they're committed.
+//! start out unstaged, because `svn commit` leaves them out too, and a file that was lost
+//! by accident mustn't be deleted on the server. Staging one runs `svn delete`.
 //!
 //! Since "staged" means "included in the next commit" rather than "copied into an index",
 //! the index text of every file is its `BASE` text, so the diff gutter shows all local
@@ -1057,7 +1058,7 @@ impl GitRepository for SvnRepository {
                 } else {
                     let unstaged_paths = entries
                         .iter()
-                        .filter(|entry| entry.is_excluded_from_commit())
+                        .filter(|entry| entry.is_left_out_of_commit())
                         .map(|entry| entry.path.as_str())
                         .collect::<HashSet<_>>();
                     paths
@@ -1267,6 +1268,7 @@ impl GitRepository for SvnRepository {
                 let mut to_add = Vec::new();
                 let mut to_resolve = Vec::new();
                 let mut to_include = Vec::new();
+                let mut to_delete = Vec::new();
                 for path in &paths {
                     let path = path.as_unix_str();
                     match entries_by_path.get(path) {
@@ -1277,6 +1279,9 @@ impl GitRepository for SvnRepository {
                             }
                             if entry.change() == Some(Change::Conflicted) {
                                 to_resolve.push(path_target(path));
+                            }
+                            if entry.item == ItemStatus::Missing && !entry.was_added {
+                                to_delete.push(path_target(path));
                             }
                             if entry.is_excluded_from_commit() {
                                 to_include.push(path_target(path));
@@ -1303,6 +1308,9 @@ impl GitRepository for SvnRepository {
                         &env,
                     )
                     .await?;
+                }
+                if !to_delete.is_empty() {
+                    run_on_targets(&svn, &["delete"], to_delete, &env).await?;
                 }
                 if !to_resolve.is_empty() {
                     run_on_targets(&svn, &["resolve", "--accept", "working"], to_resolve, &env)
@@ -1342,7 +1350,6 @@ impl GitRepository for SvnRepository {
                                 Some(
                                     Change::Added
                                         | Change::Deleted
-                                        | Change::Missing
                                         | Change::Modified
                                         | Change::TypeChanged
                                 )
@@ -1412,7 +1419,6 @@ impl GitRepository for SvnRepository {
                 let targets = plan.to_delete.iter().map(String::as_str).map(path_target);
                 run_on_targets(&svn, &["delete"], targets.collect(), &env).await?;
             }
-
             let mut message_file = tempfile::NamedTempFile::new()?;
             message_file.write_all(message.as_bytes())?;
             message_file.flush()?;
@@ -2353,7 +2359,7 @@ fn file_status(entry: &StatusEntry, change: Change) -> FileStatus {
         Change::Modified => StatusCode::Modified,
         Change::TypeChanged => StatusCode::TypeChanged,
     };
-    if entry.is_excluded_from_commit() {
+    if entry.is_left_out_of_commit() {
         TrackedStatus {
             index_status: StatusCode::Unmodified,
             worktree_status: code,
@@ -2371,7 +2377,8 @@ fn file_status(entry: &StatusEntry, change: Change) -> FileStatus {
 struct CommitPlan {
     /// Paths to pass to `svn commit --depth empty`.
     targets: Vec<String>,
-    /// Missing paths to schedule for deletion before committing.
+    /// Missing directories to schedule for deletion before committing, because every file in
+    /// them is being deleted.
     to_delete: Vec<String>,
     /// Paths that were added and then deleted from disk, which have nothing to commit.
     to_revert: Vec<String>,
@@ -2387,16 +2394,10 @@ fn plan_commit(entries: &[StatusEntry], working_directory: &Path) -> CommitPlan 
         .map(|entry| (entry.path.as_str(), entry))
         .collect::<HashMap<_, _>>();
     let is_committable = |entry: &StatusEntry| {
-        !entry.is_excluded_from_commit()
+        !entry.is_left_out_of_commit()
             && matches!(
                 entry.change(),
-                Some(
-                    Change::Added
-                        | Change::Deleted
-                        | Change::Missing
-                        | Change::Modified
-                        | Change::TypeChanged
-                )
+                Some(Change::Added | Change::Deleted | Change::Modified | Change::TypeChanged)
             )
     };
 
@@ -2435,31 +2436,38 @@ fn plan_commit(entries: &[StatusEntry], working_directory: &Path) -> CommitPlan 
         }
     }
 
-    let is_missing = |path: &str| {
-        entries_by_path
-            .get(path)
-            .is_some_and(|entry| entry.item == ItemStatus::Missing)
+    let is_emptied = |directory: &str| {
+        let prefix = format!("{directory}/");
+        let mut files = entries
+            .iter()
+            .filter(|entry| entry.path.starts_with(&prefix))
+            .filter(|entry| !has_descendant(&paths, &entry.path))
+            .peekable();
+        files.peek().is_some()
+            && files.all(|entry| entry.item == ItemStatus::Deleted && is_committable(entry))
     };
-    // Deleting a missing directory deletes everything in it, so only the topmost one is
-    // passed to `svn delete` and `svn commit`.
-    let topmost_missing = |path: &str| {
-        path_ancestors(path)
-            .find(|ancestor| is_missing(ancestor))
-            .unwrap_or(path)
-            .to_string()
-    };
-    let mut to_delete = BTreeSet::new();
-    for target in &targets {
-        if is_missing(target) {
-            to_delete.insert(topmost_missing(target));
-        }
-    }
+    let emptied_directories = entries
+        .iter()
+        .filter(|entry| entry.item == ItemStatus::Missing && !entry.was_added)
+        .map(|entry| entry.path.as_str())
+        .filter(|path| is_emptied(path))
+        .collect::<BTreeSet<_>>();
+    // Deleting a directory deletes everything in it, so only the topmost one is passed to
+    // `svn delete` and `svn commit`.
+    let is_inside_emptied =
+        |path: &str| path_ancestors(path).any(|ancestor| emptied_directories.contains(ancestor));
+    plan.to_delete = emptied_directories
+        .iter()
+        .filter(|path| !is_inside_emptied(path))
+        .map(|path| path.to_string())
+        .collect();
     plan.targets = targets
         .into_iter()
-        .filter(|target| !path_ancestors(target).any(|ancestor| to_delete.contains(ancestor)))
+        .filter(|target| !is_inside_emptied(target))
         .map(str::to_string)
+        .chain(plan.to_delete.iter().cloned())
         .collect();
-    plan.to_delete = to_delete.into_iter().collect();
+    plan.targets.sort_unstable();
     plan
 }
 
@@ -2548,6 +2556,11 @@ impl StatusEntry {
         }
     }
 
+    fn is_left_out_of_commit(&self) -> bool {
+        self.is_excluded_from_commit() || self.item == ItemStatus::Missing
+    }
+
+    /// Whether the entry was put in the changelist that holds unstaged files.
     fn is_excluded_from_commit(&self) -> bool {
         self.changelist.as_deref() == Some(IGNORE_ON_COMMIT_CHANGELIST)
     }
@@ -3057,7 +3070,7 @@ mod tests {
                 (
                     entry.path.as_str(),
                     entry.change(),
-                    entry.is_excluded_from_commit(),
+                    entry.is_left_out_of_commit(),
                 )
             })
             .collect::<Vec<_>>();
@@ -3066,8 +3079,8 @@ mod tests {
             [
                 ("a.txt", Some(Change::Modified), false),
                 ("new & improved.txt", Some(Change::Untracked), false),
-                ("gone.txt", Some(Change::Missing), false),
-                ("added-then-removed.txt", None, false),
+                ("gone.txt", Some(Change::Missing), true),
+                ("added-then-removed.txt", None, true),
                 ("conflict.txt", Some(Change::Conflicted), false),
                 ("props.txt", Some(Change::Modified), false),
                 ("b.txt", Some(Change::Modified), true),
@@ -3089,7 +3102,7 @@ mod tests {
                     }
                     .into()
                 ),
-                (repo_path("gone.txt"), staged(StatusCode::Deleted)),
+                (repo_path("gone.txt"), unstaged(StatusCode::Deleted)),
                 (repo_path("new & improved.txt"), FileStatus::Untracked),
                 (repo_path("props.txt"), staged(StatusCode::Modified)),
             ]
@@ -3253,8 +3266,14 @@ Cannot display: file marked as a binary type.
             entry("new", ItemStatus::Added),
             entry("new/file.txt", ItemStatus::Added),
             entry("gone", ItemStatus::Missing),
-            entry("gone/one.txt", ItemStatus::Missing),
-            entry("gone/two.txt", ItemStatus::Missing),
+            entry("gone/nested", ItemStatus::Missing),
+            entry("gone/nested/two.txt", ItemStatus::Deleted),
+            entry("gone/one.txt", ItemStatus::Deleted),
+            entry("lost", ItemStatus::Missing),
+            entry("lost/one.txt", ItemStatus::Missing),
+            entry("partly-gone", ItemStatus::Missing),
+            entry("partly-gone/deleted.txt", ItemStatus::Deleted),
+            entry("partly-gone/lost.txt", ItemStatus::Missing),
             entry("untracked.txt", ItemStatus::Unversioned),
             StatusEntry {
                 was_added: true,
@@ -3269,6 +3288,7 @@ Cannot display: file marked as a binary type.
                     "gone".to_string(),
                     "new".to_string(),
                     "new/file.txt".to_string(),
+                    "partly-gone/deleted.txt".to_string(),
                 ],
                 to_delete: vec!["gone".to_string()],
                 to_revert: vec!["added-then-removed.txt".to_string()],
@@ -3412,6 +3432,9 @@ Cannot display: file marked as a binary type.
                 ("a.txt", "one\ntwo\n"),
                 ("b.txt", "bee\n"),
                 ("gone.txt", "gone\n"),
+                ("lost.txt", "lost\n"),
+                ("partly/gone.txt", "gone\n"),
+                ("partly/lost.txt", "lost\n"),
                 ("dir/c.txt", "sea\n"),
                 ("deleted-dir/d.txt", "dee\n"),
             ],
@@ -3426,18 +3449,26 @@ Cannot display: file marked as a binary type.
         write_file(&working_copy, "new-dir/nested/n.txt", "nested\n");
         write_file(&working_copy, "new-dir/.DS_Store", "ignored\n");
         fs::remove_file(working_copy.join("gone.txt")).unwrap();
+        fs::remove_file(working_copy.join("lost.txt")).unwrap();
         fs::remove_dir_all(working_copy.join("deleted-dir")).unwrap();
+        fs::remove_dir_all(working_copy.join("partly")).unwrap();
 
         assert_eq!(
             statuses(&repository, &[]).await,
             [
                 ("a.txt".to_string(), staged(StatusCode::Modified)),
                 ("b.txt".to_string(), staged(StatusCode::Modified)),
-                ("deleted-dir/d.txt".to_string(), staged(StatusCode::Deleted)),
-                ("gone.txt".to_string(), staged(StatusCode::Deleted)),
+                (
+                    "deleted-dir/d.txt".to_string(),
+                    unstaged(StatusCode::Deleted)
+                ),
+                ("gone.txt".to_string(), unstaged(StatusCode::Deleted)),
+                ("lost.txt".to_string(), unstaged(StatusCode::Deleted)),
                 ("new-dir/nested/n.txt".to_string(), FileStatus::Untracked),
                 ("new.txt".to_string(), FileStatus::Untracked),
                 ("new@2x.txt".to_string(), FileStatus::Untracked),
+                ("partly/gone.txt".to_string(), unstaged(StatusCode::Deleted)),
+                ("partly/lost.txt".to_string(), unstaged(StatusCode::Deleted)),
             ]
         );
         // A path inside an unversioned directory can be refreshed on its own.
@@ -3456,6 +3487,9 @@ Cannot display: file marked as a binary type.
                     repo_path("new.txt"),
                     repo_path("new@2x.txt"),
                     repo_path("new-dir/nested/n.txt"),
+                    repo_path("gone.txt"),
+                    repo_path("partly/gone.txt"),
+                    repo_path("deleted-dir/d.txt"),
                 ],
                 env.clone(),
             )
@@ -3472,12 +3506,15 @@ Cannot display: file marked as a binary type.
                 ("b.txt".to_string(), unstaged(StatusCode::Modified)),
                 ("deleted-dir/d.txt".to_string(), staged(StatusCode::Deleted)),
                 ("gone.txt".to_string(), staged(StatusCode::Deleted)),
+                ("lost.txt".to_string(), unstaged(StatusCode::Deleted)),
                 (
                     "new-dir/nested/n.txt".to_string(),
                     staged(StatusCode::Added)
                 ),
                 ("new.txt".to_string(), staged(StatusCode::Added)),
                 ("new@2x.txt".to_string(), staged(StatusCode::Added)),
+                ("partly/gone.txt".to_string(), staged(StatusCode::Deleted)),
+                ("partly/lost.txt".to_string(), unstaged(StatusCode::Deleted)),
             ]
         );
 
@@ -3561,10 +3598,14 @@ Cannot display: file marked as a binary type.
             .await
             .unwrap();
 
-        // Only the unstaged file is left.
+        // Only the unstaged files are left, and the missing one is still on the server.
         assert_eq!(
             statuses(&repository, &[]).await,
-            [("b.txt".to_string(), unstaged(StatusCode::Modified))]
+            [
+                ("b.txt".to_string(), unstaged(StatusCode::Modified)),
+                ("lost.txt".to_string(), unstaged(StatusCode::Deleted)),
+                ("partly/lost.txt".to_string(), unstaged(StatusCode::Deleted)),
+            ]
         );
         // XML output is always UTF-8, whatever the test's locale is.
         let log = run(
@@ -3585,6 +3626,42 @@ Cannot display: file marked as a binary type.
         }
         assert!(!log.contains("/trunk/b.txt"), "{log}");
         assert!(!log.contains(".DS_Store"), "{log}");
+        assert!(!log.contains("lost.txt"), "{log}");
+
+        // Ticking a missing file and changing your mind leaves it out again.
+        let missing_paths = vec![repo_path("lost.txt"), repo_path("partly/lost.txt")];
+        repository
+            .stage_paths(missing_paths.clone(), env.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            statuses(&repository, &missing_paths).await,
+            [
+                ("lost.txt".to_string(), staged(StatusCode::Deleted)),
+                ("partly/lost.txt".to_string(), staged(StatusCode::Deleted)),
+            ]
+        );
+        repository
+            .unstage_paths(missing_paths.clone(), env.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            statuses(&repository, &missing_paths).await,
+            [
+                ("lost.txt".to_string(), unstaged(StatusCode::Deleted)),
+                ("partly/lost.txt".to_string(), unstaged(StatusCode::Deleted)),
+            ]
+        );
+        repository
+            .checkout_files(None, missing_paths, env.clone())
+            .await
+            .unwrap();
+        for path in ["lost.txt", "partly/lost.txt"] {
+            assert_eq!(
+                fs::read_to_string(working_copy.join(path)).unwrap(),
+                "lost\n"
+            );
+        }
 
         let head = repository.show("HEAD".into()).await.unwrap();
         assert_eq!(head.message.as_ref(), "Commit – with unicode");
