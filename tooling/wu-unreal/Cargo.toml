@@ -17,9 +17,11 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
+memmap2 = "0.9"
 serde.workspace = true
 serde_json.workspace = true
 serde_json_lenient.workspace = true
+url.workspace = true
 which.workspace = true
 
 [target.'cfg(windows)'.dependencies]

@@ -270,6 +270,13 @@ fn document_position<'a>(
 }
 
 fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let Some(body) = read_body(reader)? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+pub fn read_body(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {
     let mut length = None;
     loop {
         let mut header = String::new();
@@ -295,20 +302,25 @@ fn read_message(reader: &mut impl BufRead) -> Result<Option<Value>> {
     };
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some(body))
 }
 
-/// Several threads answer requests, so each message is written in one go.
+/// Several threads answer requests, so stdout stays locked for a whole message.
 fn write_message(message: &Value) -> Result<()> {
-    let body = serde_json::to_string(message)?;
-    let mut writer = std::io::stdout().lock();
-    write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())?;
+    write_body(&mut std::io::stdout().lock(), &serde_json::to_vec(message)?)
+}
+
+pub fn write_body(writer: &mut impl Write, body: &[u8]) -> Result<()> {
+    write!(writer, "Content-Length: {}
+
+", body.len())?;
+    writer.write_all(body)?;
     writer.flush()?;
     Ok(())
 }
 
 /// Converts an LSP position (UTF-16 code units) to a byte offset.
-fn offset_at(text: &str, line: usize, character: usize) -> Option<usize> {
+pub fn offset_at(text: &str, line: usize, character: usize) -> Option<usize> {
     let mut line_start = 0;
     for _ in 0..line {
         line_start += text[line_start..].find('\n')? + 1;

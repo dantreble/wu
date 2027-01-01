@@ -58,6 +58,9 @@ up `compile_commands.json` when it lands. Later opens skip the database when no
 
 ### What clangd indexes
 
+This is about clangd's own index, which new projects do not use. The compile
+database still decides which files clangd can check when you open them.
+
 `--index` picks which `.cpp` files go into the compile database clangd
 indexes. Engine headers are always indexed through your includes, so
 go-to-declaration into the engine works with every scope.
@@ -106,6 +109,48 @@ files are indexed, and clangd starts on them at your next edit or file open.
 `wu-unreal open --engine-folder` also shows the engine in the file tree. Its
 files use the project's clangd (`language_servers_for_folders`), so there is
 no second index in memory. That setting needs a Wu built from this fork.
+
+### wu's own index
+
+New projects use wu's own index instead of clangd's background index. It reads
+the code as text, as Rider does, instead of compiling every file. clangd still
+runs, but only compiles the files you open: it provides their errors and
+completion.
+
+`wu-unreal setup path/to/Game.uproject --indexer clangd` switches a project to
+clangd's index, and `--indexer wu` switches it back. Later setups keep the
+choice. Reopen the project after switching. wu's index needs clangd installed: if
+it is not when you set up a project, setup says so and uses clangd's index until
+you switch.
+
+The index covers every header and `.cpp` file in your project and the engine,
+except `ThirdParty` folders, whatever the `--index` scope. It answers symbol
+search and find references, go to implementation, and go to definition wherever
+clangd has not compiled the file yet or only knows the declaration. It is saved
+in wu's cache folder, the engine's part is shared between projects, and later
+opens only read files that changed.
+
+Reading text has limits:
+
+- Code in every `#if` branch is indexed, including branches your build skips.
+- References that cannot be told apart, such as calls through a template
+  parameter, are left in, so there can be a few too many.
+- Before clangd is ready, a call to an overloaded function can list every
+  overload that takes that many arguments.
+- Names built inside your own multi-line macros are not found.
+- Rename changes every use it is sure of, and says how many it left. Overloads
+  with the same name are renamed together. It refuses, and changes nothing, for
+  names declared in the engine or while the index is not ready.
+- Completion adds types that your file does not include yet, but not functions
+  or types inside a namespace. The quick fix covers those too.
+
+The index also adds missing includes. Completing a class adds its header, and
+errors about an unknown or incomplete type offer to include it. Private headers
+of other modules are never offered.
+
+`wu-unreal index path/to/Game.uproject` builds the index and prints its size and
+time. Add `--search NAME`, `--definition FILE:LINE:COLUMN` or
+`--references FILE:LINE:COLUMN` to ask it directly.
 
 ### Engine discovery
 
