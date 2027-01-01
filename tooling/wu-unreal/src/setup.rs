@@ -1162,7 +1162,9 @@ fn choose_indexer(
                 "--background-index=0",
                 // Unused, but setup would add it back.
                 "--background-index-priority=normal",
-                "-j=6",
+                // Opening a file takes about 1.7 GB for the precompiled header
+                // while it loads, and a restored session opens many at once.
+                "-j=2",
             ],
         }),
     };
