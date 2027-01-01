@@ -4430,6 +4430,11 @@ impl GitPanel {
             return;
         }
 
+        if self.is_svn(cx) && !self.has_staged_changes() {
+            error_spawn(&t!("No files are included in this commit"), window, cx);
+            return;
+        }
+
         let askpass = self.askpass_delegate("git commit", window, cx);
         let commit_message = self.custom_or_suggested_commit_message(window, cx);
 
@@ -6633,6 +6638,10 @@ impl GitPanel {
             (false, t!("You must resolve conflicts before committing"))
         } else if !self.has_staged_changes() && !self.has_tracked_changes() && !self.amend_pending {
             (false, t!("No changes to commit"))
+        } else if self.is_svn(cx) && !self.has_staged_changes() {
+            // Every change starts out staged, so these were all left out on purpose, and a
+            // Subversion commit can't be undone once it's on the server.
+            (false, t!("No files are included in this commit"))
         } else if self.pending_commit.is_some() {
             (false, t!("Commit in progress"))
         } else if !self.has_commit_message(cx) {
@@ -7229,13 +7238,17 @@ impl GitPanel {
 
     fn render_commit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_commit, tooltip) = self.configure_commit_button(cx);
-        let title = self.commit_button_title();
+        let is_svn = self.is_svn(cx);
+        let title = if is_svn {
+            t!("Commit")
+        } else {
+            self.commit_button_title()
+        };
         let commit_tooltip_focus_handle = self.commit_editor.focus_handle(cx);
         let options = self.commit_options();
         let amend = options.amend;
         let signoff = options.signoff;
         let no_verify = options.no_verify;
-        let is_svn = self.is_svn(cx);
 
         let label_color = if self.pending_commit.is_some() {
             Color::Disabled
@@ -12237,6 +12250,48 @@ mod tests {
             commit_history_from_response(no_entries.clone(), false, None),
             CommitHistory::Loaded(no_entries)
         );
+    }
+
+    #[gpui::test]
+    async fn test_svn_does_not_commit_files_left_out(cx: &mut TestAppContext) {
+        init_test(cx);
+        for (metadata_directory, can_commit_unstaged) in [(".git", true), (".svn", false)] {
+            let fs = FakeFs::new(cx.background_executor.clone());
+            fs.insert_tree(
+                "/root",
+                json!({ metadata_directory: {}, "a.txt": "changed" }),
+            )
+            .await;
+            let metadata_path = Path::new(path!("/root")).join(metadata_directory);
+            fs.set_status_for_repo(
+                &metadata_path,
+                &[("a.txt", StatusCode::Modified.worktree())],
+            );
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let window_handle =
+                cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+            let workspace = window_handle
+                .read_with(cx, |mw, _| mw.workspace().clone())
+                .unwrap();
+            let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+            cx.executor().run_until_parked();
+
+            let panel = workspace.update_in(&mut cx, GitPanel::new);
+            cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+            cx.executor().run_until_parked();
+            panel.update_in(&mut cx, |panel, window, cx| {
+                assert!(panel.has_tracked_changes());
+                assert!(!panel.has_staged_changes());
+                panel.commit_editor.update(cx, |editor, cx| {
+                    editor.set_text("message", window, cx);
+                });
+                assert_eq!(
+                    panel.configure_commit_button(cx).0,
+                    can_commit_unstaged,
+                    "{metadata_directory}"
+                );
+            });
+        }
     }
 
     #[gpui::test]

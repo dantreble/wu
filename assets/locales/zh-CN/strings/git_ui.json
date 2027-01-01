@@ -186,6 +186,7 @@
   "No commit message": "没有提交消息",
   "No commits found": "未找到提交",
   "No commits yet": "尚无提交",
+  "No files are included in this commit": "此次提交未包含任何文件",
   "No remote available to push to. Add a remote to be able to publish changes.": "没有可推送的远程仓库。请添加远程仓库以发布更改。",
   "No remote configured for repository": "仓库未配置远程仓库",
   "No repository found": "未找到仓库",

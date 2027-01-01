@@ -346,7 +346,11 @@ impl CommitModal {
         let (can_commit, tooltip, commit_label, co_authors, active_repo, commit_options, workspace) =
             self.git_panel.update(cx, |git_panel, cx| {
                 let (can_commit, tooltip) = git_panel.configure_commit_button(cx);
-                let title = git_panel.commit_button_title();
+                let title = if git_panel.is_svn(cx) {
+                    t!("Commit")
+                } else {
+                    git_panel.commit_button_title()
+                };
                 let co_authors = git_panel.render_co_authors(cx);
                 let active_repo = git_panel.active_repository.clone();
                 let commit_options = git_panel.commit_options();
