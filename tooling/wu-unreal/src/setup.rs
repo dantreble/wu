@@ -6,7 +6,8 @@
 use crate::clangd_proxy;
 use crate::engine::{Engine, Platform};
 use crate::engine_database::{
-    CommandTemplate, copy_response_files, engine_entries, merge_source_build_entries,
+    CommandTemplate, add_precompiled_headers, copy_response_files, engine_entries,
+    merge_source_build_entries,
 };
 use crate::engine_index;
 use crate::index_scope::{IndexScope, TargetExport, filter_entries, normalize_dir};
@@ -123,7 +124,7 @@ fn update_compile_database(
     }
     // Also names how the database was built, so a newer wu-unreal rebuilds it.
     let mut scope_marker = format!(
-        "{}\nengine-unity\nresponse-copies",
+        "{}\nengine-unity\nresponse-copies\nprecompiled-headers",
         options.index_scope.name()
     );
     // Merging reads MSVC-style response files, which other platforms do not have.
@@ -149,23 +150,19 @@ fn update_compile_database(
         return Ok(());
     }
 
-    let export = if options.index_scope == IndexScope::Project {
-        None
-    } else {
-        if !full_is_fresh || !is_fresh(project, &modules) {
-            export_module_graph(project, engine, options, &modules)?;
-        }
-        Some(TargetExport::load(&modules)?)
-    };
-    let directories = match (&export, options.index_scope) {
-        (Some(export), IndexScope::Dependencies) => {
+    if !full_is_fresh || !is_fresh(project, &modules) {
+        export_module_graph(project, engine, options, &modules)?;
+    }
+    let export = TargetExport::load(&modules)?;
+    let directories = match options.index_scope {
+        IndexScope::Dependencies => {
             let mut directories = export.visible_module_directories(&project.dir);
             // Generated files under the project's Intermediate folder.
             directories.push(normalize_dir(&project.dir.to_string_lossy()));
             Some(directories)
         }
-        (_, IndexScope::Target) => None,
-        _ => Some(vec![normalize_dir(&project.dir.to_string_lossy())]),
+        IndexScope::Target => None,
+        IndexScope::Project => Some(vec![normalize_dir(&project.dir.to_string_lossy())]),
     };
 
     let contents =
@@ -176,7 +173,7 @@ fn update_compile_database(
     roots.extend(toolchain_roots(&entries, options.platform));
     copy_response_files(&mut entries, &database_dir.join("project"), &roots)?;
     let mut merged = Vec::new();
-    if let Some(export) = &export {
+    if options.index_scope != IndexScope::Project {
         let module_names = match options.index_scope {
             IndexScope::Dependencies => export.visible_module_names(&project.dir),
             _ => export.modules().keys().cloned().collect(),
@@ -184,7 +181,7 @@ fn update_compile_database(
         match CommandTemplate::from_project_entries(&entries, &project.dir) {
             Ok(template) => {
                 let added = engine_entries(
-                    export,
+                    &export,
                     &module_names,
                     &entries,
                     &engine.root,
@@ -233,6 +230,21 @@ fn update_compile_database(
             }
             Err(error) => log(options, &format!("Not indexing engine files: {error:#}")),
         }
+    }
+    // After the engine's entries, which copy their flags from a project file.
+    // Other platforms do not use MSVC's flags.
+    if options.platform == Platform::Win64 {
+        let changed = add_precompiled_headers(
+            &entries,
+            &export,
+            &engine.root,
+            options.platform.name(),
+            &database_dir.join("precompiled-headers"),
+        )?;
+        log(
+            options,
+            &format!("Added the precompiled header to {changed} project files"),
+        );
     }
     let total = entries.len();
     let entries = match &directories {
