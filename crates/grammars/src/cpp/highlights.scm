@@ -300,3 +300,356 @@ type: (primitive_type) @type.builtin
 
 (user_defined_literal
   (literal_suffix) @operator)
+
+; Unreal Engine reflection macros: UCLASS(MinimalAPI, meta=(DisplayName="A")).
+; They have no trailing semicolon, so the parser reads them as calls,
+; declarations or errors depending on what surrounds them.
+([
+  (call_expression
+    function: (identifier) @_macro
+    arguments: (argument_list
+      [
+        (identifier) @attribute
+        (assignment_expression
+          left: (identifier) @attribute)
+      ]))
+  (field_initializer
+    (field_identifier) @_macro
+    (argument_list
+      [
+        (identifier) @attribute
+        (assignment_expression
+          left: (identifier) @attribute)
+      ]))
+]
+  (#any-of? @_macro
+    "UCLASS" "USTRUCT" "UENUM" "UINTERFACE" "UPROPERTY" "UFUNCTION" "UDELEGATE" "UPARAM" "UMETA"))
+
+([
+  (function_declarator
+    declarator: [
+      (identifier)
+      (field_identifier)
+    ] @_macro
+    parameters: (parameter_list
+      [
+        (parameter_declaration
+          type: (type_identifier) @attribute)
+        (optional_parameter_declaration
+          type: (type_identifier) @attribute)
+      ]))
+  (parameter_declaration
+    type: (type_identifier) @_macro
+    [
+      (abstract_function_declarator
+        parameters: (parameter_list
+          [
+            (parameter_declaration
+              type: (type_identifier) @attribute)
+            (optional_parameter_declaration
+              type: (type_identifier) @attribute)
+          ]))
+      (ERROR
+        (parameter_list
+          [
+            (parameter_declaration
+              type: (type_identifier) @attribute)
+            (optional_parameter_declaration
+              type: (type_identifier) @attribute)
+          ]))
+    ])
+]
+  (#any-of? @_macro
+    "UCLASS" "USTRUCT" "UENUM" "UINTERFACE" "UPROPERTY" "UFUNCTION" "UDELEGATE" "UPARAM" "UMETA"))
+
+([
+  (field_declaration
+    (type_identifier) @_macro
+    .
+    (parenthesized_declarator
+      (field_identifier) @attribute))
+  (ERROR
+    (type_identifier) @_macro
+    .
+    (parenthesized_declarator
+      (field_identifier) @attribute))
+]
+  (#any-of? @_macro
+    "UCLASS" "USTRUCT" "UENUM" "UINTERFACE" "UPROPERTY" "UFUNCTION" "UDELEGATE" "UPARAM" "UMETA"))
+
+; Metadata keys. A comma list nests one level per key, and queries cannot
+; recurse, so keys after the tenth keep their default colour.
+([
+  (call_expression
+    function: (identifier) @_macro
+    arguments: (argument_list
+      (assignment_expression
+        left: (identifier) @_meta
+        right: (parenthesized_expression [
+          (identifier) @attribute
+          (assignment_expression
+            left: (identifier) @attribute)
+          (comma_expression [
+            (identifier) @attribute
+            (assignment_expression
+              left: (identifier) @attribute)
+            (comma_expression [
+              (identifier) @attribute
+              (assignment_expression
+                left: (identifier) @attribute)
+              (comma_expression [
+                (identifier) @attribute
+                (assignment_expression
+                  left: (identifier) @attribute)
+                (comma_expression [
+                  (identifier) @attribute
+                  (assignment_expression
+                    left: (identifier) @attribute)
+                  (comma_expression [
+                    (identifier) @attribute
+                    (assignment_expression
+                      left: (identifier) @attribute)
+                    (comma_expression [
+                      (identifier) @attribute
+                      (assignment_expression
+                        left: (identifier) @attribute)
+                      (comma_expression [
+                        (identifier) @attribute
+                        (assignment_expression
+                          left: (identifier) @attribute)
+                        (comma_expression [
+                          (identifier) @attribute
+                          (assignment_expression
+                            left: (identifier) @attribute)
+                        ])
+                      ])
+                    ])
+                  ])
+                ])
+              ])
+            ])
+          ])
+        ]))))
+  (field_initializer
+    (field_identifier) @_macro
+    (argument_list
+      (assignment_expression
+        left: (identifier) @_meta
+        right: (parenthesized_expression [
+          (identifier) @attribute
+          (assignment_expression
+            left: (identifier) @attribute)
+          (comma_expression [
+            (identifier) @attribute
+            (assignment_expression
+              left: (identifier) @attribute)
+            (comma_expression [
+              (identifier) @attribute
+              (assignment_expression
+                left: (identifier) @attribute)
+              (comma_expression [
+                (identifier) @attribute
+                (assignment_expression
+                  left: (identifier) @attribute)
+                (comma_expression [
+                  (identifier) @attribute
+                  (assignment_expression
+                    left: (identifier) @attribute)
+                  (comma_expression [
+                    (identifier) @attribute
+                    (assignment_expression
+                      left: (identifier) @attribute)
+                    (comma_expression [
+                      (identifier) @attribute
+                      (assignment_expression
+                        left: (identifier) @attribute)
+                      (comma_expression [
+                        (identifier) @attribute
+                        (assignment_expression
+                          left: (identifier) @attribute)
+                        (comma_expression [
+                          (identifier) @attribute
+                          (assignment_expression
+                            left: (identifier) @attribute)
+                        ])
+                      ])
+                    ])
+                  ])
+                ])
+              ])
+            ])
+          ])
+        ]))))
+]
+  (#any-of? @_macro
+    "UCLASS" "USTRUCT" "UENUM" "UINTERFACE" "UPROPERTY" "UFUNCTION" "UDELEGATE" "UPARAM" "UMETA")
+  (#any-of? @_meta "meta" "Meta"))
+
+([
+  (function_declarator
+    declarator: [
+      (identifier)
+      (field_identifier)
+    ] @_macro
+    parameters: (parameter_list
+      (optional_parameter_declaration
+        type: (type_identifier) @_meta
+        default_value: (parenthesized_expression [
+          (identifier) @attribute
+          (assignment_expression
+            left: (identifier) @attribute)
+          (comma_expression [
+            (identifier) @attribute
+            (assignment_expression
+              left: (identifier) @attribute)
+            (comma_expression [
+              (identifier) @attribute
+              (assignment_expression
+                left: (identifier) @attribute)
+              (comma_expression [
+                (identifier) @attribute
+                (assignment_expression
+                  left: (identifier) @attribute)
+                (comma_expression [
+                  (identifier) @attribute
+                  (assignment_expression
+                    left: (identifier) @attribute)
+                  (comma_expression [
+                    (identifier) @attribute
+                    (assignment_expression
+                      left: (identifier) @attribute)
+                    (comma_expression [
+                      (identifier) @attribute
+                      (assignment_expression
+                        left: (identifier) @attribute)
+                      (comma_expression [
+                        (identifier) @attribute
+                        (assignment_expression
+                          left: (identifier) @attribute)
+                        (comma_expression [
+                          (identifier) @attribute
+                          (assignment_expression
+                            left: (identifier) @attribute)
+                        ])
+                      ])
+                    ])
+                  ])
+                ])
+              ])
+            ])
+          ])
+        ]))))
+  (parameter_declaration
+    type: (type_identifier) @_macro
+    [
+      (abstract_function_declarator
+        parameters: (parameter_list
+          (optional_parameter_declaration
+            type: (type_identifier) @_meta
+            default_value: (parenthesized_expression [
+              (identifier) @attribute
+              (assignment_expression
+                left: (identifier) @attribute)
+              (comma_expression [
+                (identifier) @attribute
+                (assignment_expression
+                  left: (identifier) @attribute)
+                (comma_expression [
+                  (identifier) @attribute
+                  (assignment_expression
+                    left: (identifier) @attribute)
+                  (comma_expression [
+                    (identifier) @attribute
+                    (assignment_expression
+                      left: (identifier) @attribute)
+                    (comma_expression [
+                      (identifier) @attribute
+                      (assignment_expression
+                        left: (identifier) @attribute)
+                      (comma_expression [
+                        (identifier) @attribute
+                        (assignment_expression
+                          left: (identifier) @attribute)
+                        (comma_expression [
+                          (identifier) @attribute
+                          (assignment_expression
+                            left: (identifier) @attribute)
+                          (comma_expression [
+                            (identifier) @attribute
+                            (assignment_expression
+                              left: (identifier) @attribute)
+                            (comma_expression [
+                              (identifier) @attribute
+                              (assignment_expression
+                                left: (identifier) @attribute)
+                            ])
+                          ])
+                        ])
+                      ])
+                    ])
+                  ])
+                ])
+              ])
+            ]))))
+      (ERROR
+        (parameter_list
+          (optional_parameter_declaration
+            type: (type_identifier) @_meta
+            default_value: (parenthesized_expression [
+              (identifier) @attribute
+              (assignment_expression
+                left: (identifier) @attribute)
+              (comma_expression [
+                (identifier) @attribute
+                (assignment_expression
+                  left: (identifier) @attribute)
+                (comma_expression [
+                  (identifier) @attribute
+                  (assignment_expression
+                    left: (identifier) @attribute)
+                  (comma_expression [
+                    (identifier) @attribute
+                    (assignment_expression
+                      left: (identifier) @attribute)
+                    (comma_expression [
+                      (identifier) @attribute
+                      (assignment_expression
+                        left: (identifier) @attribute)
+                      (comma_expression [
+                        (identifier) @attribute
+                        (assignment_expression
+                          left: (identifier) @attribute)
+                        (comma_expression [
+                          (identifier) @attribute
+                          (assignment_expression
+                            left: (identifier) @attribute)
+                          (comma_expression [
+                            (identifier) @attribute
+                            (assignment_expression
+                              left: (identifier) @attribute)
+                            (comma_expression [
+                              (identifier) @attribute
+                              (assignment_expression
+                                left: (identifier) @attribute)
+                            ])
+                          ])
+                        ])
+                      ])
+                    ])
+                  ])
+                ])
+              ])
+            ]))))
+    ])
+]
+  (#any-of? @_macro
+    "UCLASS" "USTRUCT" "UENUM" "UINTERFACE" "UPROPERTY" "UFUNCTION" "UDELEGATE" "UPARAM" "UMETA")
+  (#any-of? @_meta "meta" "Meta"))
+
+([
+  (identifier)
+  (type_identifier)
+  (field_identifier)
+] @constant.builtin
+  (#any-of? @constant.builtin
+    "UCLASS" "USTRUCT" "UENUM" "UINTERFACE" "UPROPERTY" "UFUNCTION" "UDELEGATE" "UPARAM" "UMETA"))

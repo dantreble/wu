@@ -10,11 +10,76 @@ pub(crate) fn semantic_token_rules() -> SemanticTokenRules {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, BorrowAppContext, TestAppContext};
-    use language::{AutoindentMode, Buffer};
+    use gpui::{AppContext as _, BorrowAppContext, Hsla, TestAppContext};
+    use language::{AutoindentMode, Buffer, Rope};
     use settings::SettingsStore;
     use std::num::NonZeroU32;
+    use theme::SyntaxTheme;
     use unindent::Unindent;
+
+    fn highlighted_as<'a>(capture_name: &'static str, text: &'a str) -> Vec<&'a str> {
+        let language = crate::language("cpp", tree_sitter_cpp::LANGUAGE.into());
+        language.set_theme(&SyntaxTheme::new_test([(capture_name, Hsla::default())]));
+        language
+            .highlight_text(&Rope::from(text), 0..text.len())
+            .map(|(range, _)| &text[range])
+            .collect()
+    }
+
+    #[test]
+    fn test_unreal_specifier_highlighting() {
+        for (text, specifiers) in [
+            (
+                "UCLASS(ClassGroup=AbilitySystem, hidecategories=(Object,LOD), editinlinenew, meta=(BlueprintSpawnableComponent), MinimalAPI)\nclass UA : public UB {};",
+                vec![
+                    "ClassGroup",
+                    "hidecategories",
+                    "editinlinenew",
+                    "meta",
+                    "BlueprintSpawnableComponent",
+                    "MinimalAPI",
+                ],
+            ),
+            (
+                "class A\n{\n\tGENERATED_BODY()\npublic:\n\tUPROPERTY(EditAnywhere, meta=(ClampMin=\"0\", Units=\"cm\"))\n\tfloat X;\n};",
+                vec!["EditAnywhere", "meta", "ClampMin", "Units"],
+            ),
+            (
+                "class A\n{\n\tUPROPERTY(EditAnywhere, Category=\"B\", meta=(ClampMin=\"0\", AllowPrivateAccess))\n\tTArray<int32> X;\n};",
+                vec![
+                    "EditAnywhere",
+                    "Category",
+                    "meta",
+                    "ClampMin",
+                    "AllowPrivateAccess",
+                ],
+            ),
+            (
+                "class A\n{\n\tUPROPERTY(Transient)\n\tTObjectPtr<UB> X;\n};",
+                vec!["Transient"],
+            ),
+            (
+                "class A\n{\n\tUFUNCTION(BlueprintCallable)\n\tGAME_API void F();\n};",
+                vec!["BlueprintCallable"],
+            ),
+            (
+                "class A\n{\n\tUFUNCTION(Server, Reliable)\n\tvoid F(UPARAM(ref) int32& X, UPARAM(DisplayName=\"Y\") int32 Y);\n};",
+                vec!["Server", "Reliable", "ref", "DisplayName"],
+            ),
+            (
+                "UENUM(BlueprintType)\nenum class EA : uint8\n{\n\tB UMETA(DisplayName=\"B\", Hidden),\n};",
+                vec!["BlueprintType", "DisplayName", "Hidden"],
+            ),
+        ] {
+            assert_eq!(highlighted_as("attribute", text), specifiers, "{text}");
+        }
+    }
+
+    #[test]
+    fn test_unreal_specifier_names_in_ordinary_code() {
+        let text = "void F(int Category, int meta = (X, Y)) { Server(Category, meta = (Transient, Hidden)); }";
+        assert_eq!(highlighted_as("attribute", text), Vec::<&str>::new());
+    }
 
     #[gpui::test]
     async fn test_cpp_autoindent_switch_case(cx: &mut TestAppContext) {
