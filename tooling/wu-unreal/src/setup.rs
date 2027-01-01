@@ -46,10 +46,10 @@ pub enum Indexer {
 
 /// UnrealBuildTool's full output and the module graph live here; the
 /// project-root compile_commands.json is the scoped copy clangd reads.
-const DATABASE_DIR: &str = ".wu/compile-database";
-const DATABASE_FILE: &str = "compile_commands.json";
-const MODULES_FILE: &str = "modules.json";
-const SCOPE_FILE: &str = "scope";
+pub(crate) const DATABASE_DIR: &str = ".wu/compile-database";
+pub(crate) const DATABASE_FILE: &str = "compile_commands.json";
+pub(crate) const MODULES_FILE: &str = "modules.json";
+pub(crate) const SCOPE_FILE: &str = "scope";
 const DEBUGGER_SCRIPT: &str = ".wu/debugger/unreal_debugger.py";
 const HELD_BACK_MESSAGE: &str =
     "clangd indexes your project first; Wu adds the engine when that is done";

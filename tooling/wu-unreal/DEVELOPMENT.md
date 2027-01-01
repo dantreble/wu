@@ -78,6 +78,12 @@ this work.
 - **clangd without its index knows no headers to include.** `missing_includes.rs`
   adds them to clangd's completions and code actions. Completion runs on every
   key press, so it reads the index without first updating it.
+- **wu runs a code action's edit or its command, never both.** The fix that adds a
+  module is a command: `clangd_proxy.rs` writes `Build.cs` to disk, then asks wu to
+  add the include. Editing `Build.cs` through wu would leave it unsaved, and no
+  language server is told what unsaved C# files hold.
+- **clangd rereads its compile database at most every 5 seconds**, so a refresh
+  waits that long before telling clangd to compile the open files again.
 - **Windows cannot replace a mapped file.** Each saved index gets a new name, and
   older ones are deleted once nothing has them open.
 - **tree-sitter was tried for the index.** It ran at 7 MB/s and failed to parse

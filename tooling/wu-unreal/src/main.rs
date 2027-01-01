@@ -3,6 +3,7 @@
 mod asset;
 mod blueprint_files;
 mod blueprint_results;
+mod build_rules;
 mod clangd_proxy;
 mod code_index;
 mod cpp_symbols;
@@ -15,6 +16,7 @@ mod index_scope;
 mod integration;
 mod lsp;
 mod missing_includes;
+mod missing_modules;
 mod modules;
 mod project;
 mod property_redirects;
