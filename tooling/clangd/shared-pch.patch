@@ -149,8 +149,40 @@ index 5e5e23d..5c5449d 100644
  /// Builds compiler invocation that could be used to build AST or preamble.
  std::unique_ptr<CompilerInvocation>
  buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+diff --git a/clang-tools-extra/clangd/ParsedAST.cpp b/clang-tools-extra/clangd/ParsedAST.cpp
+index df56420..675c1de 100644
+--- a/clang-tools-extra/clangd/ParsedAST.cpp
++++ b/clang-tools-extra/clangd/ParsedAST.cpp
+@@ -476,6 +476,10 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
+     Preamble->RequiredModules->adjustHeaderSearchOptions(
+         CI->getHeaderSearchOpts());
+ 
++  std::unique_ptr<CompilerInvocation> WithoutPreamble;
++  if (Preamble)
++    WithoutPreamble = std::make_unique<CompilerInvocation>(*CI);
++
+   std::optional<PreamblePatch> Patch;
+   // We might use an ignoring diagnostic consumer if they are going to be
+   // dropped later on to not pay for extra latency by processing them.
+@@ -538,7 +542,15 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
+   if (!Action->BeginSourceFile(*Clang, MainInput)) {
+     elog("BeginSourceFile() failed when building AST for {0}",
+          MainInput.getFile());
+-    return std::nullopt;
++    if (!WithoutPreamble)
++      return std::nullopt;
++    // Without this the file would look free of errors. It is slow, but only
++    // until the next edit, which builds a new preamble.
++    Preamble->Unreadable = true;
++    Action.reset();
++    Clang.reset();
++    return build(Filename, Inputs, std::move(WithoutPreamble),
++                 CompilerInvocationDiags, /*Preamble=*/nullptr);
+   }
+   // If we saw an include guard in the preamble section of the main file,
+   // mark the main-file as include-guarded.
 diff --git a/clang-tools-extra/clangd/Preamble.cpp b/clang-tools-extra/clangd/Preamble.cpp
-index 31f141f..0c5b6a8 100644
+index 31f141f..9469ce1 100644
 --- a/clang-tools-extra/clangd/Preamble.cpp
 +++ b/clang-tools-extra/clangd/Preamble.cpp
 @@ -668,6 +668,7 @@ buildPreamble(PathRef FileName, CompilerInvocation CI,
@@ -161,28 +193,64 @@ index 31f141f..0c5b6a8 100644
      Result->Diags = std::move(Diags);
      Result->Includes = CapturedInfo.takeIncludes();
      Result->Pragmas = std::make_shared<const include_cleaner::PragmaIncludes>(
-@@ -744,6 +745,7 @@ bool isPreambleCompatible(const PreambleData &Preamble,
+@@ -744,6 +745,8 @@ bool isPreambleCompatible(const PreambleData &Preamble,
  
    return compileCommandsAreEqual(Inputs.CompileCommand,
                                   Preamble.CompileCommand) &&
++         !Preamble.Unreadable &&
 +         CI.getPreprocessorOpts().ImplicitPCHInclude == Preamble.PCH &&
           Preamble.Preamble.CanReuse(CI, *ContentsBuffer, Bounds, *VFS) &&
           (!Preamble.RequiredModules ||
            Preamble.RequiredModules->canReuse(CI, VFS)) &&
 diff --git a/clang-tools-extra/clangd/Preamble.h b/clang-tools-extra/clangd/Preamble.h
-index 8a5edf1..fc6be88 100644
+index 8a5edf1..50eaf4f 100644
 --- a/clang-tools-extra/clangd/Preamble.h
 +++ b/clang-tools-extra/clangd/Preamble.h
-@@ -103,6 +103,9 @@ struct PreambleData {
+@@ -43,6 +43,7 @@
+ 
+ #include <cstddef>
+ #include <functional>
++#include <atomic>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -103,6 +104,12 @@ struct PreambleData {
    // Version of the ParseInputs this preamble was built from.
    std::string Version;
    tooling::CompileCommand CompileCommand;
 +  // The PCH this preamble continues, or empty. It is dropped when its headers
 +  // change, and then the preamble cannot be loaded either.
 +  std::string PCH;
++  // Set when this preamble's temporary file could not be read back, for example
++  // because the disk was full or the file was deleted.
++  mutable std::atomic<bool> Unreadable = false;
    // Target options used when building the preamble. Changes in target can cause
    // crashes when deserializing preamble, this enables consumers to use the
    // same target (without reparsing CompileCommand).
+diff --git a/clang-tools-extra/clangd/TUScheduler.cpp b/clang-tools-extra/clangd/TUScheduler.cpp
+index 0661ecb..88b2e7d 100644
+--- a/clang-tools-extra/clangd/TUScheduler.cpp
++++ b/clang-tools-extra/clangd/TUScheduler.cpp
+@@ -1252,9 +1252,16 @@ void ASTWorker::generateDiagnostics(
+     updateASTSignals(**AST);
+   } else {
+     // Failed to build the AST, at least report diagnostics from the
+-    // command line if there were any.
+-    // FIXME: we might have got more errors while trying to build the
+-    // AST, surface them too.
++    // command line if there were any. Say that there are no others, because the
++    // file would look free of errors.
++    Diag Failed;
++    Failed.Message = "clangd could not parse this file, so its errors are not "
++                     "shown. See clangd's log for the reason.";
++    Failed.Severity = DiagnosticsEngine::Error;
++    Failed.File = FileName;
++    Failed.AbsFile = FileName;
++    Failed.InsideMainFile = true;
++    CIDiags.push_back(std::move(Failed));
+     Callbacks.onFailedAST(FileName, Inputs.Version, CIDiags, RunPublish);
+   }
+ 
 diff --git a/clang-tools-extra/clangd/index/StdLib.cpp b/clang-tools-extra/clangd/index/StdLib.cpp
 index 2960053..0f185c9 100644
 --- a/clang-tools-extra/clangd/index/StdLib.cpp
