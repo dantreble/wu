@@ -4,6 +4,7 @@
 
 pub mod resolver;
 pub mod scanner;
+pub mod shaders;
 mod store;
 
 use anyhow::{Context as _, Result};
@@ -85,6 +86,23 @@ impl Index {
         index
     }
 
+    /// An index of files that were just read, which is not saved.
+    fn in_memory(folders: Vec<PathBuf>, files: Vec<(FileStamp, FileSymbols)>) -> Self {
+        Self {
+            folders,
+            directory: PathBuf::new(),
+            name: String::new(),
+            base: None,
+            base_files: HashMap::new(),
+            replaced: HashSet::new(),
+            changed: files
+                .into_iter()
+                .map(|(stamp, symbols)| (file_key(&stamp.path), (stamp, symbols)))
+                .collect(),
+            overlay: None,
+        }
+    }
+
     fn set_base(&mut self, segment: Segment) {
         self.base_files = (0..segment.file_count())
             .map(|file| (file_key(segment.path(file)), file))
@@ -133,20 +151,26 @@ impl Index {
 
     /// Makes one file's entry match `contents`, or drops it when `None`.
     pub fn update_file(&mut self, path: &str, contents: Option<&[u8]>) {
-        if let Some(file) = self.base_files.get(&file_key(path)) {
+        let symbols = contents.map(scan);
+        let stamp = FileStamp {
+            path: path.to_string(),
+            size: contents.map_or(0, |contents| contents.len() as u64),
+            modified: 0,
+        };
+        self.replace_file(stamp, symbols);
+    }
+
+    fn replace_file(&mut self, stamp: FileStamp, symbols: Option<FileSymbols>) {
+        let key = file_key(&stamp.path);
+        if let Some(file) = self.base_files.get(&key) {
             self.replaced.insert(*file);
         }
-        match contents {
-            Some(contents) => {
-                let stamp = FileStamp {
-                    path: path.to_string(),
-                    size: contents.len() as u64,
-                    modified: 0,
-                };
-                self.changed.insert(file_key(path), (stamp, scan(contents)));
+        match symbols {
+            Some(symbols) => {
+                self.changed.insert(key, (stamp, symbols));
             }
             None => {
-                self.changed.remove(&file_key(path));
+                self.changed.remove(&key);
             }
         }
         self.overlay = None;
@@ -510,7 +534,7 @@ pub enum Refreshed {
 impl Refresh {
     /// `progress` gets the number of files read and the total.
     pub fn run(self, force: bool, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Refreshed> {
-        let files = list_files(&self.folders);
+        let files = list_files(&self.folders, is_source_file);
         let known: HashMap<&str, &FileStamp> = self
             .known
             .iter()
@@ -627,8 +651,8 @@ pub fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
     })
 }
 
-/// Every source file under the folders, sorted by path.
-fn list_files(folders: &[PathBuf]) -> Vec<FileStamp> {
+/// Every wanted file under the folders, sorted by path.
+fn list_files(folders: &[PathBuf], is_wanted: fn(&str) -> bool) -> Vec<FileStamp> {
     struct Queue {
         folders: Vec<PathBuf>,
         busy: usize,
@@ -655,7 +679,7 @@ fn list_files(folders: &[PathBuf]) -> Vec<FileStamp> {
                     state.busy += 1;
                     drop(state);
                     let mut subfolders = Vec::new();
-                    list_folder(&folder, &mut subfolders, &mut found);
+                    list_folder(&folder, is_wanted, &mut subfolders, &mut found);
                     state = queue.lock().unwrap_or_else(PoisonError::into_inner);
                     state.folders.append(&mut subfolders);
                     state.busy -= 1;
@@ -675,7 +699,12 @@ fn list_files(folders: &[PathBuf]) -> Vec<FileStamp> {
     files
 }
 
-fn list_folder(folder: &Path, subfolders: &mut Vec<PathBuf>, files: &mut Vec<FileStamp>) {
+fn list_folder(
+    folder: &Path,
+    is_wanted: fn(&str) -> bool,
+    subfolders: &mut Vec<PathBuf>,
+    files: &mut Vec<FileStamp>,
+) {
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -686,7 +715,7 @@ fn list_folder(folder: &Path, subfolders: &mut Vec<PathBuf>, files: &mut Vec<Fil
             if !is_skipped_folder(&name) {
                 subfolders.push(entry.path());
             }
-        } else if is_source_file(&name)
+        } else if is_wanted(&normalize(&entry.path()))
             && let Ok(metadata) = entry.metadata()
             && metadata.is_file()
             && metadata.len() <= LARGEST_FILE

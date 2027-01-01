@@ -3,15 +3,15 @@
 Open a `.uproject` in Wu and get an Unreal workflow built for a text
 editor: engine discovery, clangd with UnrealBuildTool's compile
 database, build configurations as tasks, debugging, specifier
-completion, Blueprint usages of C++ code, and "open in IDE" from the
+completion, navigation in shaders, Blueprint usages of C++ code, and "open in IDE" from the
 Unreal Editor.
 
 It comes in three pieces:
 
 | Piece | Where | What it does |
 | --- | --- | --- |
-| `unreal` extension | `extensions/unreal` | Completion and hover docs for `UCLASS`/`UPROPERTY`/`UFUNCTION`/`meta=(...)` specifiers (via `wu-unreal lsp`), Blueprint usages in Find All References, reflection snippets (`uclass`, `uprop`, `ufunc`, `urpc`, `ulog`, …), and JSON schemas for `.uproject`/`.uplugin`. |
-| `wu-unreal` helper | `tooling/wu-unreal` | Finds the engine, writes the project model (`.wu/tasks.json`, `.wu/debug.json`, `.wu/settings.json`, `.clangd`), generates `compile_commands.json`, opens Wu, and runs the specifier language server. |
+| `unreal` extension | `extensions/unreal` | Completion and hover docs for `UCLASS`/`UPROPERTY`/`UFUNCTION`/`meta=(...)` specifiers (via `wu-unreal lsp`), navigation in shaders (via `wu-unreal shaders`), Blueprint usages in Find All References, reflection snippets (`uclass`, `uprop`, `ufunc`, `urpc`, `ulog`, …), and JSON schemas for `.uproject`/`.uplugin`. |
+| `wu-unreal` helper | `tooling/wu-unreal` | Finds the engine, writes the project model (`.wu/tasks.json`, `.wu/debug.json`, `.wu/settings.json`, `.clangd`), generates `compile_commands.json`, opens Wu, and runs the specifier and shader language servers. |
 | `WuSourceCodeAccess` plugin | `tooling/wu-unreal/unreal-plugin` | Unreal Editor plugin: double-clicking a C++ class, "Open Source Code" and compile errors open in Wu, in the project's window. It also opens Blueprints picked in Wu. |
 
 To change this code, start with `tooling/wu-unreal/DEVELOPMENT.md`.
@@ -313,6 +313,29 @@ The first search reads every asset, and the C++ results wait for it. Also:
   of every `Open` in the project are listed. From the declaration, only its own.
 - For engine classes, child Blueprints are found only through classes your
   project declares.
+
+**Shaders**: go to definition, Find All References, hover and symbol search work in
+`.usf` and `.ush` files, across your project, its plugins and the engine.
+
+- On an `#include`, go to definition opens the file, also for `/Engine/…` and
+  `/Plugin/…` paths.
+- On a parameter that C++ declares with `SHADER_PARAMETER` and similar macros, or a
+  define it sets with `SetDefine`, it goes to that C++ line. This includes members of
+  uniform buffers such as `View`. It reads wu's own index, so it needs that index to exist.
+- When several shaders declare the same name, files that yours includes come first.
+
+It starts with the first shader you open, reads every shader as text and keeps the
+result in memory. Nothing is saved. Limits:
+
+- There is no completion, and no errors are shown.
+- Every `#if` branch is read, so a name can have several definitions.
+- Names that the engine generates when it compiles, such as most of a material's
+  code, and names built inside macros are not found.
+- Find All References on a shader name does not search C++, and C++ does not lead to
+  shaders yet.
+
+`wu-unreal index path/to/Game.uproject --shaders` shows how many shaders there are
+and how long reading them takes.
 
 **Generated code**: Find All References leaves out the `*.gen.cpp` and
 `*.generated.h` files that Unreal writes to `Intermediate`.

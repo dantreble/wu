@@ -3,9 +3,11 @@
 
 use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::scanner::column_at;
-use crate::code_index::{CodeIndex, Found, Index, normalize, read_source};
+use crate::code_index::shaders::ShaderIndex;
+use crate::code_index::{CodeIndex, Found, Index, Reference, normalize, read_source};
 use crate::engine;
 use crate::project::Project;
+use crate::shader_server::shader_folders;
 use anyhow::{Context as _, Result, bail};
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,9 @@ pub struct IndexArgs {
     /// Index these folders instead of a project and its engine.
     #[arg(long, value_name = "FOLDER")]
     folder: Vec<PathBuf>,
+    /// Read shaders instead of C++. Nothing is saved.
+    #[arg(long)]
+    shaders: bool,
     /// Read every file again, even if the saved index is current.
     #[arg(long)]
     force: bool,
@@ -100,6 +105,9 @@ fn open_folders(folders: Vec<PathBuf>, label: &str) -> Result<Index> {
 }
 
 pub fn run(args: IndexArgs) -> Result<()> {
+    if args.shaders {
+        return run_on_shaders(&args);
+    }
     let mut index = open_for(&args.project, args.engine.as_deref(), &args.folder)?;
     for index in &mut index.indexes {
         let started = Instant::now();
@@ -142,6 +150,68 @@ pub fn run(args: IndexArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_on_shaders(args: &IndexArgs) -> Result<()> {
+    let started = Instant::now();
+    let (folders, engine_shaders) = if args.folder.is_empty() {
+        let project = Project::locate(&args.project)?;
+        let engine = engine::resolve(&project, args.engine.as_deref())?;
+        shader_folders(Some(&(project, engine.root)), Path::new("."))
+    } else {
+        let folders = args
+            .folder
+            .iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let engine = args.engine.as_ref().map(|root| root.join("Engine/Shaders"));
+        (folders, engine)
+    };
+    let index = ShaderIndex::build(folders, engine_shaders.as_deref());
+    eprintln!(
+        "{} shaders, {:.2} s",
+        index.file_count(),
+        started.elapsed().as_secs_f64()
+    );
+    if let Some(query) = &args.search {
+        for found in index.search(query, 50) {
+            println!("{}", describe(&found));
+        }
+    }
+    if let Some(position) = &args.definition {
+        print_shader_answer(&index, "definition", position)?;
+    }
+    if let Some(position) = &args.references {
+        print_shader_answer(&index, "references", position)?;
+    }
+    if args.batch {
+        for line in std::io::stdin().lock().lines() {
+            let line = line?;
+            let (kind, position) = line
+                .split_once(' ')
+                .context("expected a kind and a position")?;
+            println!("> {line}");
+            print_shader_answer(&index, kind, position)?;
+        }
+    }
+    Ok(())
+}
+
+fn print_shader_answer(index: &ShaderIndex, kind: &str, position: &str) -> Result<()> {
+    let (path, offset, source) = read_position(position)?;
+    let document = Document::shader(path.into(), source);
+    let Some(token) = document.token_at(offset) else {
+        return Ok(());
+    };
+    match kind {
+        "definition" => print_target(&document, index.definitions(&document, token)),
+        "references" => {
+            let read = |path: &str| read_source(Path::new(path)).ok();
+            print_references(&index.references(&document, token, read));
+            Ok(())
+        }
+        _ => bail!("unknown query {kind:?}"),
+    }
+}
+
 fn describe(found: &Found) -> String {
     let symbol = &found.symbol;
     let separator = if symbol.container.is_empty() {
@@ -160,7 +230,8 @@ fn describe(found: &Found) -> String {
     )
 }
 
-fn print_answer(index: &CodeIndex, kind: &str, position: &str) -> Result<()> {
+/// The file, byte offset and contents for `FILE:LINE:COLUMN`.
+fn read_position(position: &str) -> Result<(String, usize, Vec<u8>)> {
     let mut parts = position.rsplitn(3, ':');
     let column: usize = parts.next().context("no column")?.parse()?;
     let line: usize = parts.next().context("no line")?.parse()?;
@@ -171,40 +242,61 @@ fn print_answer(index: &CodeIndex, kind: &str, position: &str) -> Result<()> {
         .take(line.saturating_sub(1))
         .map(<[u8]>::len)
         .sum();
-    let document = Document::new(normalize(path).into(), source);
-    let Some(token) = document.token_at(line_start + column.saturating_sub(1)) else {
+    Ok((
+        normalize(path),
+        line_start + column.saturating_sub(1),
+        source,
+    ))
+}
+
+fn print_answer(index: &CodeIndex, kind: &str, position: &str) -> Result<()> {
+    let (path, offset, source) = read_position(position)?;
+    let document = Document::new(path.into(), source);
+    let Some(token) = document.token_at(offset) else {
         return Ok(());
     };
     match kind {
-        "definition" => match Resolver::new(index).definitions(&document, token) {
-            Some(Target::Symbols(found)) => {
-                for found in found {
-                    println!("{}", describe(&found));
-                }
-            }
-            Some(Target::Local(declaration)) => {
-                let token = document.token(declaration).context("no such token")?;
-                println!(
-                    "{}:{}:{} Local",
-                    document.path,
-                    token.line + 1,
-                    column_at(&document.source, token.start) + 1
-                );
-            }
-            None => {}
-        },
+        "definition" => print_target(
+            &document,
+            Resolver::new(index).definitions(&document, token),
+        ),
         "references" => {
-            for reference in index.references(&document, token) {
-                println!(
-                    "{}:{}:{}{}",
-                    reference.path,
-                    reference.line + 1,
-                    reference.column + 1,
-                    if reference.is_certain { "" } else { " unsure" }
-                );
-            }
+            print_references(&index.references(&document, token));
+            Ok(())
         }
         _ => bail!("unknown query {kind:?}"),
     }
+}
+
+fn print_target(document: &Document, target: Option<Target>) -> Result<()> {
+    match target {
+        Some(Target::Symbols(found)) => {
+            for found in found {
+                println!("{}", describe(&found));
+            }
+        }
+        Some(Target::Local(declaration)) => {
+            let token = document.token(declaration).context("no such token")?;
+            println!(
+                "{}:{}:{} Local",
+                document.path,
+                token.line + 1,
+                column_at(&document.source, token.start) + 1
+            );
+        }
+        None => {}
+    }
     Ok(())
+}
+
+fn print_references(references: &[Reference]) {
+    for reference in references {
+        println!(
+            "{}:{}:{}{}",
+            reference.path,
+            reference.line + 1,
+            reference.column + 1,
+            if reference.is_certain { "" } else { " unsure" }
+        );
+    }
 }

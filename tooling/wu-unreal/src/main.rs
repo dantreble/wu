@@ -22,6 +22,7 @@ mod new_class;
 mod project;
 mod property_redirects;
 mod setup;
+mod shader_server;
 mod specifiers;
 
 use anyhow::Result;
@@ -123,6 +124,8 @@ enum Commands {
     NewClass(new_class::NewClassArgs),
     /// Run the Unreal specifier language server on stdio (started by the Wu extension).
     Lsp,
+    /// Run the shader language server on stdio (started by the Wu extension).
+    Shaders,
 }
 
 fn main() {
@@ -255,6 +258,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Clangd(args) => clangd_proxy::run(args),
         Commands::NewClass(args) => new_class::run(args),
         Commands::Lsp => lsp::serve(),
+        Commands::Shaders => shader_server::serve(),
     }
 }
 

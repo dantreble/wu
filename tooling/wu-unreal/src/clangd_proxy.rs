@@ -1188,7 +1188,7 @@ fn advertise_command(initialize_answer: &mut Value) {
     }
 }
 
-fn apply_change(text: &mut String, change: &Value) {
+pub fn apply_change(text: &mut String, change: &Value) {
     let Some(new_text) = change.get("text").and_then(Value::as_str) else {
         return;
     };
@@ -1205,11 +1205,11 @@ fn apply_change(text: &mut String, change: &Value) {
     }
 }
 
-fn path_of(uri: &str) -> Option<String> {
+pub fn path_of(uri: &str) -> Option<String> {
     Some(normalize(&Url::parse(uri).ok()?.to_file_path().ok()?))
 }
 
-fn range_location(path: &str, line: u32, column: u32, length: u32) -> Value {
+pub fn range_location(path: &str, line: u32, column: u32, length: u32) -> Value {
     json!({
         "uri": Url::from_file_path(path).map(String::from).unwrap_or_default(),
         "range": {
@@ -1219,7 +1219,7 @@ fn range_location(path: &str, line: u32, column: u32, length: u32) -> Value {
     })
 }
 
-fn location(found: &Found) -> Value {
+pub fn location(found: &Found) -> Value {
     let symbol = &found.symbol;
     range_location(
         &found.path,
@@ -1229,7 +1229,7 @@ fn location(found: &Found) -> Value {
     )
 }
 
-fn symbol_information(found: &Found) -> Value {
+pub fn symbol_information(found: &Found) -> Value {
     use crate::code_index::scanner::SymbolKind;
     let kind = match found.symbol.kind {
         SymbolKind::Class | SymbolKind::Alias => 5,

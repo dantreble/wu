@@ -10,6 +10,7 @@ covers using it.
 | Helper: engine discovery, compile database, tasks, debug scenarios, specifier server | `tooling/wu-unreal/src` |
 | LLDB script: symbol loading, corrected PDBs, variable summaries | `tooling/wu-unreal/src/unreal_debugger.py`, embedded in the helper |
 | Reading assets | `tooling/wu-unreal/src/asset.rs` |
+| Shader navigation: language server; reading HLSL as C++, includes, links to C++ | `shader_server.rs`, `code_index/shaders.rs` in `tooling/wu-unreal/src` |
 | Blueprint usages: search and cache, C++ symbols, results | `blueprint_files.rs`, `cpp_symbols.rs`, `blueprint_results.rs` in `tooling/wu-unreal/src` |
 | Redirects for renamed properties | `property_redirects.rs` in `tooling/wu-unreal/src`, offered by `offer_property_redirect` in `crates/editor/src/lsp_ext.rs` |
 | Opening a usage from Wu's results | `open_blueprint_usage` in `crates/editor/src/lsp_ext.rs`, then `WuBlueprintOpener.cpp` in the plugin |
