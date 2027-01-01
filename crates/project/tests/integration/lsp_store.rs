@@ -240,6 +240,64 @@ async fn test_guest_folder_uses_host_language_servers(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_folder_opened_on_demand_uses_host_language_servers(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let settings = json!({ "language_servers_for_folders": [path!("/the-engine")] });
+    fs.insert_tree(
+        path!("/the-project"),
+        json!({ ".wu": { "settings.json": settings.to_string() } }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/the-engine"),
+        json!({ "src": { "engine.rs": "pub fn engine() {}" } }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/the-project").as_ref()], cx).await;
+    cx.run_until_parked();
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+
+    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+    let engine = worktree_store
+        .update(cx, |worktree_store, cx| {
+            worktree_store.open_folder_on_demand(path!("/the-engine"), cx)
+        })
+        .await
+        .unwrap();
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-engine/src/engine.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let mut server = fake_servers.next().await.unwrap();
+    let opened = server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(
+        opened.text_document.uri,
+        Uri::from_file_path(path!("/the-engine/src/engine.rs")).unwrap()
+    );
+    cx.run_until_parked();
+
+    let engine_id = engine.read_with(cx, |engine, _| engine.id());
+    buffer.read_with(cx, |buffer, cx| {
+        assert_eq!(buffer.file().unwrap().worktree_id(cx), engine_id);
+    });
+    project.read_with(cx, |project, cx| {
+        let lsp_store = project.lsp_store();
+        assert!(
+            !lsp_store
+                .read(cx)
+                .has_language_server_seed_for_worktree(engine_id)
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_folders_without_sharing_get_their_own_language_servers(cx: &mut TestAppContext) {
     init_test(cx);
     let (project, mut fake_servers) = open_project_and_engine(false, cx).await;

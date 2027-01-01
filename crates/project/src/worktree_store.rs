@@ -844,6 +844,49 @@ impl WorktreeStore {
         cx.background_spawn(async move { task.await.map_err(|error| (*error).cloned()) })
     }
 
+    /// Opens a folder that is read only as far as it is used. It stays out of
+    /// [`Self::visible_worktrees`], so out of file search too, and closes when
+    /// the last handle to it is dropped.
+    pub fn open_folder_on_demand(
+        &mut self,
+        abs_path: impl AsRef<Path>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Worktree>>> {
+        let abs_path = SanitizedPath::new_arc(&abs_path);
+        let existing = self.worktrees().find(|worktree| {
+            let worktree = worktree.read(cx);
+            !worktree.is_single_file() && worktree.abs_path().as_ref() == abs_path.as_path()
+        });
+        if let Some(existing) = existing {
+            return Task::ready(Ok(existing));
+        }
+        let WorktreeStoreState::Local { fs } = &self.state else {
+            return Task::ready(Err(anyhow!(
+                "remote projects cannot open folders on demand"
+            )));
+        };
+        let fs = fs.clone();
+        let next_entry_id = self.next_entry_id.clone();
+        let next_worktree_id = self.next_worktree_id();
+        cx.spawn(async move |this, cx| {
+            anyhow::ensure!(
+                fs.is_dir(abs_path.as_path()).await,
+                "{} is not a folder",
+                abs_path.as_path().display()
+            );
+            let worktree = Worktree::local_on_demand(
+                SanitizedPath::cast_arc(abs_path),
+                fs,
+                next_entry_id,
+                next_worktree_id.await?,
+                cx,
+            )
+            .await?;
+            this.update(cx, |this, cx| this.add(&worktree, cx))?;
+            Ok(worktree)
+        })
+    }
+
     fn create_remote_worktree(
         &mut self,
         client: AnyProtoClient,

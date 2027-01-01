@@ -111,9 +111,24 @@ clangd indexes in random order, so on a new project setup first leaves the
 merged engine files out. The extension's language server adds them once your own
 files are indexed, and clangd starts on them at your next edit or file open.
 
-`wu-unreal open --engine-folder` also shows the engine in the file tree. Its
-files use the project's clangd (`language_servers_for_folders`), so there is
-no second index in memory. That setting needs a Wu built from this fork.
+### The Solution view
+
+The file tree opens on **Solution**: your `.uproject`, `Config`, `Content/Python`,
+`Platforms`, `Plugins`, `Shaders` and `Source`, then the same folders of the engine.
+**All Files** at the top, or `project panel: toggle solution view`, shows the whole
+project folder. Hiding only affects the tree: Ctrl+P and project search still find
+those files.
+
+The engine is read one folder at a time as you open it, so it costs little memory,
+and it stays out of Ctrl+P and project search. Engine files use the project's clangd
+(`language_servers_for_folders`).
+
+To show more, add to `solution_view.show` in `.wu/settings.json`, for example
+`"Tools"`. Setup adds its own entries back if you remove them. This needs a Wu built
+from this fork.
+
+`wu-unreal open --engine-folder` opens the engine as a second project folder
+instead, which also puts it in Ctrl+P and project search.
 
 ### wu's own index
 

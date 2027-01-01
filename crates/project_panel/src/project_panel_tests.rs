@@ -10982,6 +10982,165 @@ async fn test_reveal_in_file_manager_path_falls_back_to_worktree_root(
 }
 
 #[gpui::test]
+async fn test_solution_view(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_fold_dirs = Some(true);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    let settings = json!({ "solution_view": {
+        "name": "Game",
+        "show": ["*.uproject", "Config", "Content/Python", "Missing/Python", "Source"],
+        "folders": {
+            path!("/engine"): { "name": "Engine 5.7", "show": ["Config", "Source"] },
+            path!("/not-there"): {},
+        },
+    } });
+    fs.insert_tree(
+        path!("/game"),
+        json!({
+            ".wu": { "settings.json": settings.to_string() },
+            "Config": { "Game.ini": "" },
+            "Content": { "Python": { "init.py": "" }, "Config": {}, "Maps": {} },
+            "Missing": { "other": "" },
+            "Source": { "Game": { "Game.cpp": "" } },
+            "Tools": { "Source": { "tool.py": "" } },
+            "Game.uproject": "",
+            "Game.uproject.bak": "",
+            "logs.txt": "",
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/engine"),
+        json!({
+            "Binaries": { "big.dll": "" },
+            "Config": { "Base.ini": "" },
+            "Source": { "Runtime": { "Core": { "Core.h": "" }, "Engine": { "Actor.h": "" } } },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/game").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    let solution = [
+        "v Game",
+        "    > Config",
+        "    > Content/Python",
+        "    > Source/Game",
+        "      Game.uproject",
+        "v Engine 5.7",
+        "    > Config",
+        "    > Source",
+    ];
+    assert_eq!(visible_entries_as_strings(&panel, 0..30, cx), solution);
+
+    let engine = project.read_with(cx, |project, cx| {
+        assert_eq!(project.visible_worktrees(cx).count(), 1);
+        project
+            .find_worktree(Path::new(path!("/engine")), cx)
+            .unwrap()
+            .0
+    });
+    let engine_has = |path: &str, cx: &mut VisualTestContext| {
+        engine.read_with(cx, |engine, _| {
+            engine.entry_for_path(rel_path(path)).is_some()
+        })
+    };
+    assert!(
+        !engine_has("Source/Runtime", cx),
+        "loaded before it was expanded"
+    );
+
+    // Opening an engine file, as go to definition does, shows it in the tree.
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/engine/Source/Runtime/Engine/Actor.h")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..30, cx),
+        [
+            "v Game",
+            "    > Config",
+            "    > Content/Python",
+            "    > Source/Game",
+            "      Game.uproject",
+            "v Engine 5.7",
+            "    > Config",
+            "    v Source/Runtime",
+            "        > Core",
+            "        v Engine",
+            "              Actor.h  <== selected  <== marked",
+        ]
+    );
+    assert!(!engine_has("Source/Runtime/Core/Core.h", cx));
+
+    let set_solution_view = |value: bool, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project_panel.get_or_insert_default().solution_view = Some(value);
+                });
+            });
+        });
+        cx.run_until_parked();
+    };
+    set_solution_view(false, cx);
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..30, cx),
+        [
+            "v game",
+            "    > .wu",
+            "    > Config",
+            "    > Content",
+            "    > Missing",
+            "    > Source/Game",
+            "    > Tools/Source",
+            "      Game.uproject",
+            "      Game.uproject.bak",
+            "      logs.txt",
+        ]
+    );
+
+    // An expanded folder that the Solution view hides takes its contents along.
+    toggle_expand_dir(&panel, "game/Tools/Source", cx);
+    set_solution_view(true, cx);
+    assert!(
+        !visible_entries_as_strings(&panel, 0..30, cx)
+            .iter()
+            .any(|entry| entry.contains("tool.py"))
+    );
+}
+
+#[gpui::test]
 async fn test_hide_hidden_entries(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

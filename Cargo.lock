@@ -9420,6 +9420,7 @@ dependencies = [
  "git",
  "git_ui",
  "git_ui_core",
+ "globset",
  "gpui",
  "i18n",
  "itertools 0.14.0",

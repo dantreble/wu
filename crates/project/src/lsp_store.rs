@@ -3307,7 +3307,7 @@ impl LocalLspStore {
         cx: &App,
     ) -> Option<Entity<Worktree>> {
         let guest = worktree.read(cx);
-        if !guest.is_visible() {
+        if guest.is_single_file() {
             return None;
         }
         let guest_id = guest.id();

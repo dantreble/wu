@@ -896,6 +896,11 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub hide_hidden: Option<bool>,
+    /// Whether to show only the files named by a project's `solution_view`
+    /// setting, where it has one.
+    ///
+    /// Default: true
+    pub solution_view: Option<bool>,
     /// Whether to stick parent directories at top of the project panel.
     ///
     /// Default: true

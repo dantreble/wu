@@ -71,6 +71,10 @@ pub struct ProjectSettingsContent {
     /// Default: []
     pub start_language_servers_on_open: Option<Vec<String>>,
 
+    /// What the project panel's Solution view shows for this folder. Without
+    /// it, the panel has no Solution view and shows every file.
+    pub solution_view: Option<SolutionViewContent>,
+
     pub terminal: Option<ProjectTerminalSettingsContent>,
 
     /// Configuration for Debugger-related features
@@ -87,10 +91,37 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        language_servers_for_folders, start_language_servers_on_open, terminal, load_direnv, git_hosting_providers,
+        language_servers_for_folders, start_language_servers_on_open, solution_view, terminal, load_direnv, git_hosting_providers,
     },
     defaults: { lsp, dap },
 });
+
+/// The project panel's Solution view: the files that matter in a folder, and
+/// other folders to list under it.
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct SolutionViewContent {
+    /// The name to show instead of the folder's own.
+    pub name: Option<String>,
+    /// Globs of the files and folders to show, relative to this folder. A
+    /// folder is shown with everything in it.
+    pub show: Option<Vec<String>>,
+    /// Other folders to list under this one, such as an engine or a library.
+    /// Each is read as you expand it and is left out of file search. Paths are
+    /// absolute or relative to this folder.
+    pub folders: Option<BTreeMap<String, SolutionFolderContent>>,
+}
+
+/// A folder listed in the project panel's Solution view.
+#[with_fallible_options]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct SolutionFolderContent {
+    /// The name to show instead of the folder's own.
+    pub name: Option<String>,
+    /// Globs of the files and folders to show, relative to this folder. Leave
+    /// it out to show everything.
+    pub show: Option<Vec<String>>,
+}
 
 /// When to scan content of linked directories.
 #[derive(
