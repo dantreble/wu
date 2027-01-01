@@ -6,12 +6,13 @@
 use crate::clangd_proxy;
 use crate::engine::{Engine, Platform};
 use crate::engine_database::{
-    CommandTemplate, add_precompiled_headers, copy_response_files, engine_entries,
-    merge_source_build_entries,
+    CommandTemplate, PRECOMPILED_HEADERS_DIR, add_precompiled_headers, copy_response_files,
+    engine_entries, merge_source_build_entries,
 };
 use crate::engine_index;
 use crate::index_scope::{IndexScope, TargetExport, filter_entries, normalize_dir};
 use crate::project::{Project, Target, TargetKind};
+use crate::shared_pch;
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -57,6 +58,7 @@ pub(crate) const DATABASE_DIR: &str = ".wu/compile-database";
 pub(crate) const DATABASE_FILE: &str = "compile_commands.json";
 pub(crate) const MODULES_FILE: &str = "modules.json";
 pub(crate) const SCOPE_FILE: &str = "scope";
+const SHARED_PCH_DIR: &str = "shared-pch";
 const DEBUGGER_SCRIPT: &str = ".wu/debugger/unreal_debugger.py";
 const HELD_BACK_MESSAGE: &str =
     "clangd indexes your project first; Wu adds the engine when that is done";
@@ -98,7 +100,22 @@ pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result
     }
     update_compile_database(project, engine, options)?;
     // The database names the MSVC toolset, which the clangd config needs.
-    write_clangd_config(&project.dir)
+    write_clangd_config(&project.dir)?;
+    // Last, because clangd reads the config above. Files work without them.
+    if options.platform == Platform::Win64
+        && let Some(clangd) = shared_pch::bundled_clangd()
+        && let Err(error) = shared_pch::build(
+            &project.dir.join(DATABASE_DIR).join(SHARED_PCH_DIR),
+            &clangd,
+            |message| log(options, message),
+        )
+    {
+        log(
+            options,
+            &format!("C++ files will load more slowly: {error:#}"),
+        );
+    }
+    Ok(())
 }
 
 fn update_compile_database(
@@ -131,6 +148,16 @@ fn update_compile_database(
     let merge_source_build = engine.is_source_build && options.platform == Platform::Win64;
     if merge_source_build {
         scope_marker.push_str("\nsource-build-unity");
+    }
+    // Only our own clangd can use prepared headers, and each build needs its own.
+    let clangd = if options.platform == Platform::Win64 {
+        shared_pch::bundled_clangd()
+    } else {
+        None
+    };
+    if let Some(clangd) = &clangd {
+        scope_marker.push_str("\nshared-pch ");
+        scope_marker.push_str(&shared_pch::clangd_identity(clangd)?);
     }
     let previous_scope = fs::read_to_string(&scope_file).unwrap_or_default();
     if full_is_fresh && previous_scope == scope_marker && is_fresh(project, &scoped) {
@@ -239,12 +266,15 @@ fn update_compile_database(
             &export,
             &engine.root,
             options.platform.name(),
-            &database_dir.join("precompiled-headers"),
+            &database_dir.join(PRECOMPILED_HEADERS_DIR),
         )?;
         log(
             options,
             &format!("Added the precompiled header to {changed} project files"),
         );
+        if let Some(clangd) = &clangd {
+            shared_pch::add_to_files(&entries, &database_dir.join(SHARED_PCH_DIR), clangd)?;
+        }
     }
     let total = entries.len();
     let entries = match &directories {
@@ -1010,7 +1040,7 @@ pub(crate) fn msvc_minor_in(text: &str) -> Option<u32> {
 // A raw string: `\` line continuations would strip the indentation YAML needs.
 const CLANGD_BODY: &str = r#"CompileFlags:
   # MSVC precompiled-header flags that clangd cannot use.
-  Remove: [/Yu*, /Yc*, /Fp*, /FS, /d2*, /experimental:*, /analyze*, -include-pch, -Winvalid-pch]
+  Remove: [/Yu*, /Yc*, /Fp*, /FS, /d2*, /experimental:*, /analyze*, -Winvalid-pch]
   # clang-cl reports the traditional MSVC preprocessor, which sends Unreal's
   # macros (UE_LOG, UE_APPEND_VA_ARG_COUNT) down a branch clang cannot expand.
   # MSVC builds with /Zc:preprocessor, so match that.

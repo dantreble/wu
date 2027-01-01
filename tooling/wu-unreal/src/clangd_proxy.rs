@@ -15,6 +15,7 @@ use crate::missing_includes::{self, ADD_MODULE_COMMAND, SHORTEST_COMPLETION};
 use crate::missing_modules;
 use crate::modules::Modules;
 use crate::setup::{DATABASE_DIR, DATABASE_FILE, MODULES_FILE, SCOPE_FILE};
+use crate::shared_pch;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -62,6 +63,9 @@ pub struct ClangdArgs {
 }
 
 pub fn find_clangd() -> Option<PathBuf> {
+    if let Some(bundled) = shared_pch::bundled_clangd() {
+        return Some(bundled);
+    }
     if let Ok(path) = which::which("clangd") {
         return Some(path);
     }
