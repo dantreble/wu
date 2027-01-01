@@ -82,6 +82,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_unreal_automation_test_runnables(cx: &mut TestAppContext) {
+        let language = crate::language("cpp", tree_sitter_cpp::LANGUAGE.into());
+        let source = r#"
+            IMPLEMENT_SIMPLE_AUTOMATION_TEST(FBasicTest, "Game.Basic", Flags::Editor | Flags::Engine)
+            bool FBasicTest::RunTest(const FString& Parameters)
+            {
+                return CallSomething("Not.A.Test");
+            }
+
+            namespace Tests
+            {
+                IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(FCustomTest, FBase, TEXT("Game.With Space"), TestFlags);
+
+                BEGIN_DEFINE_SPEC(FThingSpec, "Game.Thing", TestFlags)
+                    int32 Value;
+                END_DEFINE_SPEC(FThingSpec)
+                void FThingSpec::Define() {}
+            }
+        "#
+        .unindent();
+        let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language, cx));
+        cx.run_until_parked();
+
+        let runnables = buffer.read_with(cx, |buffer, _| {
+            buffer
+                .snapshot()
+                .runnable_ranges(0..buffer.len())
+                .map(|range| {
+                    (
+                        range.runnable.tags[0].0.to_string(),
+                        range.extra_captures["unreal_test"].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            runnables,
+            [
+                ("unreal-automation-test", "Game.Basic"),
+                ("unreal-automation-test", "Game.With Space"),
+                ("unreal-automation-tests", "Game.Thing"),
+            ]
+            .map(|(tag, name)| (tag.to_string(), name.to_string()))
+        );
+    }
+
+    #[gpui::test]
     async fn test_cpp_autoindent_switch_case(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let test_settings = SettingsStore::test(cx);

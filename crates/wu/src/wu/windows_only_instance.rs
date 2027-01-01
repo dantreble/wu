@@ -35,7 +35,7 @@ fn instance_identifier() -> String {
 
 #[inline]
 fn is_first_instance() -> bool {
-    unsafe {
+    let mutex = unsafe {
         CreateMutexW(
             None,
             false,
@@ -43,13 +43,19 @@ fn is_first_instance() -> bool {
         )
         .expect("Unable to create instance mutex.")
     };
-    unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
+    let is_first_instance = unsafe { GetLastError() != ERROR_ALREADY_EXISTS };
+    if !is_first_instance {
+        // Development builds keep running. Holding on to the mutex would make the first
+        // instance look alive after it exits.
+        unsafe { CloseHandle(mutex).log_err() };
+    }
+    is_first_instance
 }
 
-pub fn handle_single_instance(opener: OpenListener, args: &Args) -> bool {
+/// Listens for messages from the CLI and other instances, unless another instance already does.
+pub fn listen_if_first_instance(opener: OpenListener) -> bool {
     let is_first_instance = is_first_instance();
     if is_first_instance {
-        // We are the first instance, listen for messages sent from other instances
         std::thread::Builder::new()
             .name("EnsureSingleton".to_owned())
             .spawn(move || {
@@ -61,7 +67,13 @@ pub fn handle_single_instance(opener: OpenListener, args: &Args) -> bool {
                 })
             })
             .unwrap();
-    } else if !args.foreground {
+    }
+    is_first_instance
+}
+
+pub fn handle_single_instance(opener: OpenListener, args: &Args) -> bool {
+    let is_first_instance = listen_if_first_instance(opener);
+    if !is_first_instance && !args.foreground {
         // We are not the first instance, send args to the first instance
         send_args_to_instance(args).log_err();
     }

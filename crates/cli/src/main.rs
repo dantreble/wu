@@ -44,6 +44,8 @@ trait InstalledApp {
         user_data_dir: Option<&str>,
     ) -> io::Result<ExitStatus>;
     fn path(&self) -> PathBuf;
+    #[cfg(not(target_os = "macos"))]
+    fn is_running(&self, user_data_dir: Option<&str>) -> bool;
 }
 
 #[derive(Parser, Debug)]
@@ -134,6 +136,13 @@ struct Args {
     /// configuration is found in the project directory.
     #[arg(long)]
     dev_container: bool,
+    /// Save edited files in the projects that contain the given paths, or in every project.
+    ///
+    /// Opens nothing, and does nothing if Wu is not running. Files that changed on disk are
+    /// left alone and make the command fail.
+    #[cfg(not(target_os = "macos"))]
+    #[arg(long, conflicts_with_all = ["wait", "add", "new", "reuse", "existing", "classic", "diff", "foreground"])]
+    save_all: bool,
     /// Pairs of file paths to diff. Can be specified multiple times.
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
@@ -581,6 +590,16 @@ fn run() -> Result<()> {
         std::process::exit(status.code().unwrap_or(1));
     }
 
+    #[cfg(not(target_os = "macos"))]
+    let save_all = args.save_all;
+    #[cfg(target_os = "macos")]
+    let save_all = false;
+
+    #[cfg(not(target_os = "macos"))]
+    if save_all && !app.is_running(user_data_dir.as_deref()) {
+        return Ok(());
+    }
+
     let (server, server_name) =
         IpcOneShotServer::<IpcHandshake>::new().context("Handshake before Wu spawn")?;
     let url = format!("wu-cli://{server_name}");
@@ -711,21 +730,27 @@ fn run() -> Result<()> {
                 #[cfg(not(target_os = "windows"))]
                 let wsl = None;
 
-                let open_request = CliRequest::Open {
-                    paths,
-                    urls,
-                    diff_paths,
-                    diff_all: diff_all_mode,
-                    wsl,
-                    wait: args.wait,
-                    open_behavior,
-                    env,
-                    user_data_dir: user_data_dir_for_thread,
-                    dev_container: args.dev_container,
-                    cwd: env::current_dir().ok(),
+                let request = if save_all {
+                    CliRequest::SaveAll {
+                        paths: paths.into_iter().map(PathBuf::from).collect(),
+                    }
+                } else {
+                    CliRequest::Open {
+                        paths,
+                        urls,
+                        diff_paths,
+                        diff_all: diff_all_mode,
+                        wsl,
+                        wait: args.wait,
+                        open_behavior,
+                        env,
+                        user_data_dir: user_data_dir_for_thread,
+                        dev_container: args.dev_container,
+                        cwd: env::current_dir().ok(),
+                    }
                 };
 
-                tx.send(open_request)?;
+                tx.send(request)?;
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -937,16 +962,8 @@ mod linux {
         }
 
         fn launch(&self, ipc_url: String, user_data_dir: Option<&str>) -> anyhow::Result<()> {
-            let data_dir = user_data_dir
-                .map(PathBuf::from)
-                .unwrap_or_else(|| paths::data_dir().clone());
-
-            let sock_path = data_dir.join(format!(
-                "wu-{}.sock",
-                *release_channel::RELEASE_CHANNEL_NAME
-            ));
             let sock = UnixDatagram::unbound()?;
-            if sock.connect(&sock_path).is_err() {
+            if sock.connect(socket_path(user_data_dir)).is_err() {
                 self.boot_background(ipc_url, user_data_dir)?;
             } else {
                 sock.send(ipc_url.as_bytes())?;
@@ -970,6 +987,22 @@ mod linux {
         fn path(&self) -> PathBuf {
             self.0.clone()
         }
+
+        fn is_running(&self, user_data_dir: Option<&str>) -> bool {
+            UnixDatagram::unbound()
+                .and_then(|socket| socket.connect(socket_path(user_data_dir)))
+                .is_ok()
+        }
+    }
+
+    fn socket_path(user_data_dir: Option<&str>) -> PathBuf {
+        user_data_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| paths::data_dir().clone())
+            .join(format!(
+                "wu-{}.sock",
+                *release_channel::RELEASE_CHANNEL_NAME
+            ))
     }
 
     impl App {
@@ -1271,6 +1304,10 @@ mod windows {
 
         fn path(&self) -> PathBuf {
             self.0.clone()
+        }
+
+        fn is_running(&self, _user_data_dir: Option<&str>) -> bool {
+            !check_single_instance()
         }
     }
 

@@ -623,8 +623,84 @@ pub async fn handle_cli_connection(
                 // resolve_open_behavior
                 debug_panic!("unexpected SetOpenBehavior message");
             }
+            CliRequest::SaveAll { paths } => {
+                let status = match save_edited_files(&paths, cx).await {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        responses
+                            .send(CliResponse::Stderr {
+                                message: format!("{error:#}"),
+                            })
+                            .log_err();
+                        1
+                    }
+                };
+                responses.send(CliResponse::Exit { status }).log_err();
+            }
         }
     }
+}
+
+/// Saves without prompting or formatting, because the caller is waiting and the user is in
+/// another program. Reports the files that need the user's decision instead.
+async fn save_edited_files(paths: &[PathBuf], cx: &mut AsyncApp) -> Result<()> {
+    let mut unsaved = Vec::new();
+    let mut saves = Vec::new();
+    cx.update(|cx| {
+        let mut projects = Vec::new();
+        for window in cx.windows() {
+            let Some(multi_workspace) = window
+                .downcast::<MultiWorkspace>()
+                .and_then(|window| window.read(cx).ok())
+            else {
+                continue;
+            };
+            for workspace in multi_workspace.workspaces() {
+                let project = workspace.read(cx).project();
+                if paths.is_empty()
+                    || project
+                        .read(cx)
+                        .visibility_for_paths(paths, false, cx)
+                        .is_some()
+                {
+                    projects.push(project.clone());
+                }
+            }
+        }
+
+        for project in projects {
+            for buffer in project.read(cx).opened_buffers(cx) {
+                let (path, changed_on_disk) = {
+                    let buffer = buffer.read(cx);
+                    let Some(file) = buffer.file().filter(|_| buffer.is_dirty()) else {
+                        continue;
+                    };
+                    (
+                        file.full_path(cx),
+                        buffer.has_conflict() || file.disk_state().is_deleted(),
+                    )
+                };
+                if changed_on_disk {
+                    unsaved.push(format!("{}: changed on disk", path.display()));
+                } else {
+                    let save = project.update(cx, |project, cx| project.save_buffer(buffer, cx));
+                    saves.push(async move { (path, save.await) });
+                }
+            }
+        }
+    });
+
+    for (path, result) in futures::future::join_all(saves).await {
+        if let Err(error) = result {
+            unsaved.push(format!("{}: {error:#}", path.display()));
+        }
+    }
+    anyhow::ensure!(
+        unsaved.is_empty(),
+        "Could not save:\n{}",
+        unsaved.join("\n")
+    );
+    Ok(())
 }
 
 /// Resolves the CLI open behavior when no explicit open behavior flag was given.
@@ -2317,6 +2393,107 @@ mod tests {
         cx.run_until_parked();
 
         (exit_status, prompt_shown)
+    }
+
+    #[gpui::test]
+    async fn test_e2e_save_all(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        for project in [path!("/project"), path!("/other")] {
+            fs.insert_tree(
+                project,
+                json!({ "edited.txt": "old", "conflict.txt": "old", "clean.txt": "old" }),
+            )
+            .await;
+            open_workspace_file(
+                project,
+                workspace::OpenOptions {
+                    workspace_matching: workspace::WorkspaceMatching::None,
+                    ..Default::default()
+                },
+                app_state.clone(),
+                cx,
+            )
+            .await;
+        }
+
+        let edit = |path: &'static str, cx: &mut TestAppContext| {
+            let project = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|window| window.downcast::<MultiWorkspace>()?.read(cx).ok())
+                    .map(|window| window.workspace().read(cx).project().clone())
+                    .find(|project| {
+                        project
+                            .read(cx)
+                            .visibility_for_paths(&[path.into()], false, cx)
+                            .is_some()
+                    })
+                    .unwrap()
+            });
+            let open = project.update(cx, |project, cx| project.open_local_buffer(path, cx));
+            async move { (project, open.await.unwrap()) }
+        };
+        let mut buffers = Vec::new();
+        for path in [path!("/project/edited.txt"), path!("/other/edited.txt")] {
+            let (project, buffer) = edit(path, cx).await;
+            buffer.update(cx, |buffer, cx| buffer.set_text("new", cx));
+            buffers.push((project, buffer));
+        }
+
+        let save_all = |cx: &mut TestAppContext| {
+            run_cli_with_zed_handler(
+                cx,
+                app_state.clone(),
+                CliRequest::SaveAll {
+                    paths: vec![path!("/project").into()],
+                },
+                None,
+            )
+            .0
+        };
+        assert_eq!(save_all(cx), 0);
+        assert_eq!(
+            fs.load(path!("/project/edited.txt").as_ref())
+                .await
+                .unwrap(),
+            "new"
+        );
+        assert_eq!(
+            fs.load(path!("/other/edited.txt").as_ref()).await.unwrap(),
+            "old",
+            "other projects are left alone"
+        );
+
+        let (_project, conflict) = edit(path!("/project/conflict.txt"), cx).await;
+        conflict.update(cx, |buffer, cx| buffer.set_text("mine", cx));
+        fs.save(
+            path!("/project/conflict.txt").as_ref(),
+            &"theirs".into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        buffers[0]
+            .1
+            .update(cx, |buffer, cx| buffer.set_text("newer", cx));
+        cx.run_until_parked();
+
+        assert_eq!(save_all(cx), 1);
+        assert_eq!(
+            fs.load(path!("/project/conflict.txt").as_ref())
+                .await
+                .unwrap(),
+            "theirs",
+            "a file that changed on disk is not overwritten"
+        );
+        assert_eq!(
+            fs.load(path!("/project/edited.txt").as_ref())
+                .await
+                .unwrap(),
+            "newer",
+            "a conflict does not stop the other files"
+        );
     }
 
     #[gpui::test]

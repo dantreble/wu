@@ -19,7 +19,9 @@ covers using it.
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |
 | `language_servers_for_folders` setting | `crates/project/src/lsp_store.rs` |
 | Arrow at the debugger's current line | `crates/editor/src/element.rs`, `layout_debug_line_arrow` |
-| Coming forward on a stop | `crates/debugger_ui/src/session/running.rs` |
+| Coming forward on a stop | `crates/debugger_ui/src/session/running.rs`, `activate` in `crates/gpui_windows/src/window.rs` |
+| `wu --save-all` | `crates/cli/src/main.rs`, `save_edited_files` in `crates/wu/src/wu/open_listener.rs` |
+| Run buttons on automation tests | tags in `crates/grammars/src/cpp/runnables.scm`, tasks in `automation_test_tasks`, debug locator in the extension |
 
 ## Building on Windows
 
@@ -93,6 +95,18 @@ this work.
   older ones are deleted once nothing has them open.
 - **tree-sitter was tried for the index.** It ran at 7 MB/s and failed to parse
   61 of 77 engine files, because it does not know Unreal's macros.
+- **Live Coding never calls `SaveAllOpenDocuments`**, and has no delegate for the
+  start of a compile. The plugin instead waits inside the log line "Starting Live
+  Coding compile.", which the engine writes on the thread the compiler is waiting
+  for. Read from the 5.9 source; if an engine changes that text, the save stops
+  happening without an error.
+- **With several development builds of Wu open, only the first answers the CLI**, so
+  Live Coding saves only that one's files.
+- **A debug build reads its language files from the folder it is started in.** Started
+  in a checkout of an older branch, it shows no run buttons on automation tests.
+- **Some breakpoints never stop in Development builds**, because the code is
+  optimised. One on a function's only `UE_LOG` line moved to a closing brace that the
+  code skips; one on the opening brace worked.
 - **Release tags must not start with `v`**, which starts the release workflow.
 
 - **Raise `CACHE_VERSION`** in `blueprint_files.rs` when `asset.rs` reads something
@@ -117,5 +131,9 @@ this work.
   plugin has not been compiled since `WuBlueprintOpener` was added), the
   `DebugGame` scenario, and a source build of the engine with the current
   debugger script.
+
+- **Not tried yet:** the `DebugGame` scenario, and a source build of the engine
+  with the current debugger script. Also coming forward again after Windows refuses
+  once.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.

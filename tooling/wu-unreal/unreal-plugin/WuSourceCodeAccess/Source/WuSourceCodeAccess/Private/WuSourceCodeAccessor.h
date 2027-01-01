@@ -2,6 +2,9 @@
 
 #include "CoreMinimal.h"
 #include "ISourceCodeAccessor.h"
+#include "Templates/UniquePtr.h"
+
+class FWuLiveCodingListener;
 
 /**
  * Opens source files and the project in Wu. Select it under
@@ -10,6 +13,9 @@
 class FWuSourceCodeAccessor final : public ISourceCodeAccessor
 {
 public:
+	FWuSourceCodeAccessor();
+	virtual ~FWuSourceCodeAccessor() override;
+
 	void Startup();
 	void Shutdown();
 
@@ -32,6 +38,8 @@ private:
 	FString WuCli;
 	/** Path to `wu-unreal`, empty if not found. Used to refresh the project model. */
 	FString WuUnreal;
+	/** Saves Wu's files at the start of each Live Coding compile. */
+	TUniquePtr<FWuLiveCodingListener> LiveCodingListener;
 
 	static FString FindWuCli();
 	static FString FindWuUnreal();

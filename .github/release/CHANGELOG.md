@@ -14,6 +14,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
 - Highlight Unreal Engine specifiers in `UCLASS`, `UPROPERTY`, `UFUNCTION` and similar macros in C++.
 - Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.
+- Save Wu's edited files before an Unreal Engine Live Coding compile.
+- Add `wu --save-all` on Windows and Linux to save edited files from the command line.
+- Run and debug Unreal Engine automation tests from the editor.
+- Fix Wu sometimes staying behind other windows when the debugger stops.
 
 ## 1.7.0 - 2026-12-06
 

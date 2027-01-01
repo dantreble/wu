@@ -193,6 +193,17 @@ engine and targets for one project.
 - `UE: Clean …`, `UE: Cook content`, `UE: Package (…, Shipping)`.
 - `UE: Refresh project model (compile_commands.json)`.
 
+**Automation tests**: a run button appears beside `IMPLEMENT_SIMPLE_AUTOMATION_TEST`,
+`DEFINE_SPEC` and Unreal's other test macros. It saves, builds the editor target,
+then runs that test, or all the tests of a spec, in a new editor and exits with its
+result. The same menu can debug it. Close an editor that has Live Coding on first,
+or the build fails.
+
+**Live Coding**: with the Unreal Editor plugin installed, files edited in the
+project's window are saved when a Live Coding compile starts, without formatting
+them. A file that also changed on disk is left alone, and the editor's log says so.
+The plugin runs `wu --save-all`, which needs a Wu built from this fork.
+
 Build output uses `-FromMsBuild`, so errors are `file(line): error …`.
 
 **Debugging** (`debugger: start`): `UE: Debug <Editor> (<Configuration>)`
@@ -283,8 +294,8 @@ re-running it replaces its own entries and leaves yours alone.
 These need Wu itself to change, not an extension:
 
 - No build-configuration dropdown in the toolbar: use the task picker.
-- `SaveAllOpenDocuments` before hot reload / Live Coding is not supported,
-  so save in Wu before compiling from the editor.
+- Live Coding does not save files in Wu while the editor is paused in the
+  debugger, because Unreal skips its hooks then.
 - Debugging MSVC builds goes through LLDB's PDB support, which is weaker than
   the Visual Studio debugger. Calling functions in watches (`Tags.Num()`) fails,
   and arrays and sets with inline allocators are not formatted.

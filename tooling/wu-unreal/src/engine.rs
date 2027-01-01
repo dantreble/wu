@@ -131,6 +131,17 @@ impl Engine {
         }
     }
 
+    /// The editor that prints its log to the terminal and returns an exit code there.
+    pub fn console_editor_executable(&self, platform: Platform, configuration: &str) -> PathBuf {
+        let editor = self.editor_executable(platform, configuration);
+        match (platform, editor.file_stem()) {
+            (Platform::Win64, Some(name)) => {
+                editor.with_file_name(format!("{}-Cmd.exe", name.to_string_lossy()))
+            }
+            _ => editor,
+        }
+    }
+
     /// Editor configurations available for this engine.
     pub fn editor_configurations(&self) -> &'static [&'static str] {
         if self.is_source_build {

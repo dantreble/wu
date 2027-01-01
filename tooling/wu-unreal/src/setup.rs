@@ -46,6 +46,10 @@ pub enum Indexer {
     Clangd,
 }
 
+/// Set on test tasks to the scenario that debugs the same test. The extension's
+/// debug locator returns it, since it cannot read files itself.
+const DEBUG_SCENARIO_VARIABLE: &str = "WU_UNREAL_DEBUG_SCENARIO";
+
 /// UnrealBuildTool's full output and the module graph live here; the
 /// project-root compile_commands.json is the scoped copy clangd reads.
 pub(crate) const DATABASE_DIR: &str = ".wu/compile-database";
@@ -371,7 +375,87 @@ fn build_task(
         "-FromMsBuild".to_string(),
     ];
     args.extend(extra.iter().map(|arg| arg.to_string()));
-    task(label, &engine.build_script(platform), args, &project.dir)
+    let mut task = task(label, &engine.build_script(platform), args, &project.dir);
+    task["save"] = json!("all");
+    task
+}
+
+/// Tasks for the run buttons Wu shows beside Unreal's automation test macros, which
+/// it tags in `crates/grammars/src/cpp/runnables.scm`.
+fn automation_test_tasks(
+    project: &Project,
+    engine: &Engine,
+    platform: Platform,
+    target: &Target,
+) -> Vec<Value> {
+    let uproject = path_string(&project.uproject);
+    let mut tasks = Vec::new();
+    for configuration in ["Development", "DebugGame"] {
+        let build = build_task(
+            build_label(target, configuration),
+            engine,
+            platform,
+            &target.name,
+            configuration,
+            project,
+            &[],
+        );
+        let editor = engine.console_editor_executable(platform, configuration);
+        for (tag, filter) in [
+            ("unreal-automation-test", "^${ZED_CUSTOM_unreal_test}$"),
+            (
+                "unreal-automation-tests",
+                "StartsWith:${ZED_CUSTOM_unreal_test}",
+            ),
+        ] {
+            let mut args = vec![uproject.clone()];
+            if configuration == "DebugGame" {
+                args.push("-debug".into());
+            }
+            args.extend([
+                format!("-ExecCmds=Automation RunTests {filter};Quit"),
+                "-unattended".into(),
+                "-nopause".into(),
+                "-nosplash".into(),
+                "-log".into(),
+            ]);
+            if platform != Platform::Win64 {
+                args.push("-stdout".into());
+            }
+
+            let scenario = editor_scenario(
+                project,
+                engine,
+                platform,
+                target,
+                configuration,
+                String::new(),
+                &editor,
+                &args,
+            );
+            let mut task = build.clone();
+            task["label"] = json!(format!(
+                "{LABEL_PREFIX}Test ${{ZED_CUSTOM_unreal_test}} ({configuration})"
+            ));
+            task["command"] = json!(command_after(
+                build["command"].as_str().unwrap_or_default(),
+                &command_line(&editor, &args)
+            ));
+            task["tags"] = json!([tag]);
+            task["env"] = json!({ DEBUG_SCENARIO_VARIABLE: scenario.to_string() });
+            tasks.push(task);
+        }
+    }
+    tasks
+}
+
+/// Runs `next` only if `first` succeeds, and fails if either does.
+fn command_after(first: &str, next: &str) -> String {
+    if cfg!(windows) {
+        format!("{first}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}; {next}")
+    } else {
+        format!("{first} && {next}")
+    }
 }
 
 fn task(label: String, command: &Path, args: Vec<String>, cwd: &Path) -> Value {
@@ -486,6 +570,10 @@ pub fn tasks(project: &Project, engine: &Engine, platform: Platform) -> Vec<Valu
         }
     }
 
+    if let Some(target) = project.editor_target() {
+        tasks.extend(automation_test_tasks(project, engine, platform, target));
+    }
+
     if !project.is_code_project() {
         tasks.push(task(
             format!("{LABEL_PREFIX}Open in Unreal Editor"),
@@ -582,22 +670,45 @@ pub fn debug_scenarios(project: &Project, engine: &Engine, platform: Platform) -
             if *configuration == "DebugGame" {
                 args.push("-debug".into());
             }
-            let mut scenario = json!({
-                "label": format!("{LABEL_PREFIX}Debug {} ({configuration})", target.name),
-                "adapter": "CodeLLDB",
-                "request": "launch",
-                "program": path_string(&engine.editor_executable(platform, configuration)),
-                "args": args,
-                "cwd": path_string(&project.dir),
-                "build": build_label(target, configuration),
-                "sourceMap": source_map(project, engine, platform),
-            });
-            if platform == Platform::Win64 {
-                scenario["preRunCommands"] = json!(debugger_commands(project, configuration));
-            }
-            scenario
+            editor_scenario(
+                project,
+                engine,
+                platform,
+                target,
+                configuration,
+                format!("{LABEL_PREFIX}Debug {} ({configuration})", target.name),
+                &engine.editor_executable(platform, configuration),
+                &args,
+            )
         })
         .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn editor_scenario(
+    project: &Project,
+    engine: &Engine,
+    platform: Platform,
+    target: &Target,
+    configuration: &str,
+    label: String,
+    program: &Path,
+    args: &[String],
+) -> Value {
+    let mut scenario = json!({
+        "label": label,
+        "adapter": "CodeLLDB",
+        "request": "launch",
+        "program": path_string(program),
+        "args": args,
+        "cwd": path_string(&project.dir),
+        "build": build_label(target, configuration),
+        "sourceMap": source_map(project, engine, platform),
+    });
+    if platform == Platform::Win64 {
+        scenario["preRunCommands"] = json!(debugger_commands(project, configuration));
+    }
+    scenario
 }
 
 /// Recent Unreal versions record source files under a virtual root, so without
@@ -1273,6 +1384,26 @@ mod tests {
             debug[0]["sourceMap"]["Z:\\UEVFS\\Root"],
             path_string(&engine.root)
         );
+        let test = tasks
+            .iter()
+            .find(|task| task["tags"] == json!(["unreal-automation-test"]))
+            .unwrap();
+        assert_eq!(test["save"], "all");
+        let command = test["command"].as_str().unwrap();
+        let build_editor = tasks
+            .iter()
+            .find(|task| task["label"] == "UE: Build ShooterEditor (Development)")
+            .unwrap();
+        assert!(command.starts_with(build_editor["command"].as_str().unwrap()));
+        let filter = "-ExecCmds=Automation RunTests ^${ZED_CUSTOM_unreal_test}$;Quit";
+        assert!(command.contains("UnrealEditor-Cmd.exe' "), "{command}");
+        assert!(command.contains(&format!("'{filter}'")), "{command}");
+        let scenario: Value =
+            serde_json::from_str(test["env"][DEBUG_SCENARIO_VARIABLE].as_str().unwrap()).unwrap();
+        assert_eq!(scenario["build"], debug[0]["build"]);
+        assert_eq!(scenario["preRunCommands"], debug[0]["preRunCommands"]);
+        assert_eq!(scenario["args"][1], filter);
+
         let elsewhere = debug_scenarios(&project, &engine, Platform::Linux);
         assert!(elsewhere[0].get("preRunCommands").is_none());
     }

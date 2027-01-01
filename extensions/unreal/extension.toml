@@ -10,3 +10,5 @@ snippets = "./snippets/c++.json"
 [language_servers.unreal-ls]
 name = "Unreal Specifiers"
 languages = ["C++"]
+
+[debug_locators.unreal-automation-test]

@@ -76,6 +76,11 @@ pub enum CliRequest {
         /// `cli_default_open_behavior`, or is a one-off default.
         persist: bool,
     },
+    /// Save edited files without prompting, formatting or activating Wu.
+    SaveAll {
+        /// Limits saving to projects that contain one of these paths, unless empty.
+        paths: Vec<PathBuf>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

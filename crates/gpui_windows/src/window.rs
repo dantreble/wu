@@ -793,6 +793,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn activate(&self) {
         let hwnd = self.0.hwnd;
+        // The simulated key press below would reach whatever has focus in the window.
+        if unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() } {
+            return;
+        }
         let this = self.0.clone();
         self.0
             .executor
@@ -838,9 +842,9 @@ impl PlatformWindow for WindowsWindow {
                 ];
                 unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 
-                // todo(windows)
-                // crate `windows 0.56` reports true as Err
-                unsafe { SetForegroundWindow(hwnd).as_bool() };
+                if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+                    log::warn!("Windows refused to bring the window to the foreground");
+                }
             })
             .detach();
     }
