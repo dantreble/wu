@@ -346,7 +346,11 @@ impl CommitModal {
         let (can_commit, tooltip, commit_label, co_authors, active_repo, commit_options, workspace) =
             self.git_panel.update(cx, |git_panel, cx| {
                 let (can_commit, tooltip) = git_panel.configure_commit_button(cx);
-                let title = git_panel.commit_button_title();
+                let title = if git_panel.is_svn(cx) {
+                    t!("Commit")
+                } else {
+                    git_panel.commit_button_title()
+                };
                 let co_authors = git_panel.render_co_authors(cx);
                 let active_repo = git_panel.active_repository.clone();
                 let commit_options = git_panel.commit_options();
@@ -400,6 +404,7 @@ impl CommitModal {
             });
 
         let focus_handle = self.focus_handle(cx);
+        let is_svn = self.git_panel.read(cx).is_svn(cx);
 
         let close_kb_hint = ui::KeyBinding::for_action(&menu::Cancel, cx).map(|close_kb| {
             KeybindingHint::new(close_kb, cx.theme().colors().editor_background)
@@ -455,20 +460,28 @@ impl CommitModal {
                                         Tooltip::with_meta_in(
                                             tooltip.clone(),
                                             Some(&git::Commit),
-                                            format!(
-                                                "git commit{}{}{}",
-                                                if commit_options.amend { " --amend" } else { "" },
-                                                if commit_options.signoff {
-                                                    " --signoff"
-                                                } else {
-                                                    ""
-                                                },
-                                                if commit_options.no_verify {
-                                                    " --no-verify"
-                                                } else {
-                                                    ""
-                                                }
-                                            ),
+                                            if is_svn {
+                                                "svn commit".to_string()
+                                            } else {
+                                                format!(
+                                                    "git commit{}{}{}",
+                                                    if commit_options.amend {
+                                                        " --amend"
+                                                    } else {
+                                                        ""
+                                                    },
+                                                    if commit_options.signoff {
+                                                        " --signoff"
+                                                    } else {
+                                                        ""
+                                                    },
+                                                    if commit_options.no_verify {
+                                                        " --no-verify"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                )
+                                            },
                                             &focus_handle.clone(),
                                             cx,
                                         )
@@ -477,11 +490,15 @@ impl CommitModal {
                                     }
                                 }
                             }),
-                        self.render_git_commit_menu(
-                            format!("split-button-right-{}", commit_label),
-                            Some(focus_handle),
-                        )
-                        .into_any_element(),
+                        if is_svn {
+                            gpui::Empty.into_any_element()
+                        } else {
+                            self.render_git_commit_menu(
+                                format!("split-button-right-{}", commit_label),
+                                Some(focus_handle),
+                            )
+                            .into_any_element()
+                        },
                     )),
             )
     }

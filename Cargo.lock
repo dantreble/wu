@@ -4309,12 +4309,15 @@ dependencies = [
  "collections",
  "derive_more",
  "futures",
+ "globset",
  "gpui",
  "http_client",
+ "imara-diff",
  "itertools 0.14.0",
  "log",
  "parking_lot",
  "pretty_assertions",
+ "quick-xml 0.38.3",
  "rand 0.9.4",
  "regex",
  "rope",
@@ -4332,6 +4335,8 @@ dependencies = [
  "urlencoding",
  "util",
  "uuid",
+ "which",
+ "windows 0.61.3",
  "ztracing",
 ]
 
@@ -4928,6 +4933,7 @@ dependencies = [
  "tree-sitter-gomod",
  "tree-sitter-gowork",
  "tree-sitter-hlsl",
+ "tree-sitter-ini",
  "tree-sitter-jsdoc",
  "tree-sitter-json",
  "tree-sitter-md",
@@ -6307,6 +6313,7 @@ dependencies = [
  "tree-sitter-gitcommit",
  "tree-sitter-go",
  "tree-sitter-hlsl",
+ "tree-sitter-ini",
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
@@ -13014,6 +13021,14 @@ name = "tree-sitter-html"
 version = "0.23.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "261b708e5d92061ede329babaaa427b819329a9d427a1d710abb0f67bbef63ee"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-ini"
+version = "0.1.0"
 dependencies = [
  "cc",
  "tree-sitter-language",

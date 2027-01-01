@@ -4,8 +4,10 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+- Add Subversion support to the Git panel, the diff gutter, blame and history.
 - Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine.
 - Index new Unreal projects and their engine in about a minute, without compiling every file.
+- Fix false errors in Unreal game and plugin code that relies on the precompiled header.
 - Add the module, and the plugin if needed, to an Unreal project along with a missing include.
 - Fix Cmd+Delete not discarding a file diff in the git panel.
 - Reduce redraws in the agent chat.
@@ -13,6 +15,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
 - Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
 - Highlight Unreal Engine shader files (`.usf` and `.ush`) and other HLSL files.
+- Highlight `.ini` files, including the syntax of Unreal Engine's config files.
 - Highlight Unreal Engine specifiers in `UCLASS`, `UPROPERTY`, `UFUNCTION` and similar macros in C++.
 - Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.
 - Start indexing when an Unreal project opens, so that symbol search works before a C++ file is open.

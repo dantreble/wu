@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum IndexScope {
@@ -62,6 +62,17 @@ pub struct ModuleExport {
     pub internal_include_paths: Vec<String>,
     #[serde(default)]
     pub private_include_paths: Vec<String>,
+    /// Dependencies that depend on this module in turn. UnrealBuildTool does
+    /// not follow these when it looks for a shared precompiled header.
+    #[serde(default)]
+    pub circularly_referenced_modules: Vec<String>,
+    #[serde(default, rename = "PCHUsage")]
+    pub pch_usage: String,
+    #[serde(default, rename = "PrivatePCH")]
+    pub private_pch: Option<PathBuf>,
+    /// Set on the few engine modules whose header other modules build with.
+    #[serde(default, rename = "SharedPCH")]
+    pub shared_pch: Option<PathBuf>,
 }
 
 impl TargetExport {

@@ -100,7 +100,14 @@ pub(crate) fn commit_context_menu(
                 t!("Copy SHA"),
                 Some(CopyCommitSha.boxed_clone()),
                 move |_window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        // Subversion only understands the revision, not the id made from it.
+                        if sha.svn_revision().is_some() {
+                            sha.display_short()
+                        } else {
+                            sha.to_string()
+                        },
+                    ));
                 },
             )
             .when_some(ref_name.clone(), |menu, ref_name| {

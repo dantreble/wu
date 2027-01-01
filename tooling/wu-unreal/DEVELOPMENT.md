@@ -63,6 +63,9 @@ this work.
   `Z:\UEVFS`, a drive that exists only during the build. The project, engine,
   compiler and Windows SDK are all affected. clangd reads our copies in
   `.wu/compile-database/project` instead.
+- **`GenerateClangDatabase` always passes `-NoPCH`.** `add_precompiled_headers`
+  repeats UnrealBuildTool's choice of header from `modules.json`, and uses the
+  header's source because the wrappers exist only after a build.
 - **Some engine modules do not compile merged.** clangd's log then says
   `Failed to compile ...Module.<Name>...`. If each file compiles alone, add the module
   to `UNMERGED_MODULES` in `engine_database.rs`. `CQTest` is the only one among the

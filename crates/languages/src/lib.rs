@@ -145,6 +145,10 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
             ..Default::default()
         },
         LanguageInfo {
+            name: "ini",
+            ..Default::default()
+        },
+        LanguageInfo {
             name: "json",
             adapters: vec![json_lsp_adapter.clone(), node_version_lsp_adapter],
             context: Some(json_context_provider.clone()),
@@ -419,6 +423,76 @@ mod tests {
     use std::sync::Arc;
     use theme::SyntaxTheme;
     use util::rel_path::rel_path;
+
+    #[test]
+    fn unreal_config_files_are_highlighted_as_ini() {
+        let language = crate::language("ini", tree_sitter_ini::LANGUAGE.into());
+        assert!(language.path_suffixes().contains(&"ini".to_string()));
+        let names = [
+            "boolean", "comment", "function", "number", "operator", "property", "string", "type",
+        ];
+        language.set_theme(&SyntaxTheme::new_test(
+            names.map(|name| (name, Hsla::default())),
+        ));
+        let grammar = language.grammar().expect("ini grammar");
+        let text = r#"; Settings
+[/Script/Engine.Engine]
++ActiveClassRedirects=(OldClassName="Door",NewClassName="/Script/Game.Gate")
+!Paths=ClearArray
+Gravity = -980.5 ; kept
+Broken=(Enabled=True,Size=(X=2
+Icon=/Script/Engine.Texture2D'"/Game/Icon.Icon"'
+Title=NSLOCTEXT("Game", "Title", "Say \"hi\"")
+
+[Map /Game/Maps/Start]
+Empty=
+Url=https://example.com/?a=b"#;
+        let highlighted = |name: &str| {
+            let id = grammar.highlight_id_for_name(name).expect(name);
+            language
+                .highlight_text(&Rope::from(text), 0..text.len())
+                .filter(|(_, highlight)| *highlight == id)
+                .map(|(range, _)| &text[range])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(highlighted("comment"), ["; Settings"]);
+        assert_eq!(
+            highlighted("type"),
+            ["/Script/Engine.Engine", "Map /Game/Maps/Start"]
+        );
+        assert_eq!(
+            highlighted("property"),
+            [
+                "ActiveClassRedirects",
+                "OldClassName",
+                "NewClassName",
+                "Paths",
+                "Gravity",
+                "Broken",
+                "Enabled",
+                "Size",
+                "X",
+                "Icon",
+                "Title",
+                "Empty",
+                "Url",
+            ]
+        );
+        assert_eq!(
+            highlighted("string"),
+            [
+                "\"Door\"",
+                "\"/Script/Game.Gate\"",
+                "/Script/Engine.Texture2D'\"/Game/Icon.Icon\"'",
+                "\"Game\"",
+                "\"Title\"",
+                "\"Say \\\"hi\\\"\"",
+            ]
+        );
+        assert_eq!(highlighted("number"), ["-980.5", "2"]);
+        assert_eq!(highlighted("boolean"), ["True"]);
+        assert_eq!(highlighted("function"), ["NSLOCTEXT"]);
+    }
 
     #[test]
     fn svg_files_are_highlighted_as_xml() {
