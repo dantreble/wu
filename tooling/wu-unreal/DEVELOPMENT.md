@@ -18,6 +18,8 @@ covers using it.
 | Extension | `extensions/unreal` |
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |
 | `language_servers_for_folders` setting | `crates/project/src/lsp_store.rs` |
+| Solution view in the file tree | `crates/project_panel/src/solution_view.rs`, `update_solution_views` in `project_panel.rs`; `write_solution_view` in `tooling/wu-unreal/src/setup.rs` |
+| Folders read as they are opened | `open_folder_on_demand` in `crates/project/src/worktree_store.rs` |
 | Arrow at the debugger's current line | `crates/editor/src/element.rs`, `layout_debug_line_arrow` |
 | Coming forward on a stop | `crates/debugger_ui/src/session/running.rs`, `activate` in `crates/gpui_windows/src/window.rs` |
 | `wu --save-all` | `crates/cli/src/main.rs`, `save_edited_files` in `crates/wu/src/wu/open_listener.rs` |

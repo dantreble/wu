@@ -86,6 +86,7 @@ pub fn run(project: &Project, engine: &Engine, options: &SetupOptions) -> Result
         log(options, NO_CLANGD_MESSAGE);
     }
     merge_settings(&settings, &project_settings(engine))?;
+    write_solution_view(&settings, project, engine)?;
     write_clangd_config(&project.dir)?;
     log(
         options,
@@ -865,6 +866,56 @@ pub fn project_settings(engine: &Engine) -> Value {
     })
 }
 
+/// What Wu's file tree shows in its Solution view: the project's code and the
+/// engine's. Kept out of `project_settings`, which cannot drop an engine the
+/// project no longer uses.
+fn write_solution_view(path: &Path, project: &Project, engine: &Engine) -> Result<()> {
+    let contents =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut settings = serde_json_lenient::from_str::<Value>(&contents)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let engine_folder = path_string(&engine.root.join("Engine"));
+    if let Some(folders) = settings
+        .pointer_mut("/solution_view/folders")
+        .and_then(Value::as_object_mut)
+    {
+        folders.retain(|folder, _| {
+            *folder == engine_folder || folder.rsplit(['/', '\\']).next() != Some("Engine")
+        });
+    }
+    let mut folders = Map::new();
+    folders.insert(
+        engine_folder,
+        json!({
+            "name": format!("Engine {}", engine.version()),
+            "show": ["Config", "Platforms", "Plugins", "Shaders", "Source"],
+        }),
+    );
+    fill_missing(
+        &mut settings,
+        &json!({ "solution_view": {
+            "name": project.name,
+            "show": [
+                "*.uproject", "Config", "Content/Python", "Platforms", "Plugins",
+                "Shaders", "Source",
+            ],
+            // The file types to show inside the folders above. Files without an
+            // extension, such as some C++ headers, are always shown.
+            "files": [
+                "*.{h,hh,hpp,hxx,inl,ipp,inc,c,cc,cpp,cxx,m,mm,ispc,isph,cu,cuh,asm,natvis}",
+                "*.{usf,ush,hlsl,hlsli,glsl,glsli,glslfx}",
+                "*.{uproject,uplugin,uprogram,cs,csproj,cmake,gradle,rc,def}",
+                "*.{ini,json,xml,yaml,yml,toml,plist,csv,proto,idl}",
+                "*.{py,lua,bat,cmd,ps1,sh,command}",
+                "*.{java,kt,kts,swift,js,ts,tsx,css,less,html}",
+                "*.{md,rst,txt}",
+            ],
+            "folders": folders,
+        } }),
+    );
+    write_json(path, &settings)
+}
+
 /// clangd's per-user config file.
 fn clangd_user_config() -> Result<PathBuf> {
     let directory = if cfg!(windows) {
@@ -1282,6 +1333,40 @@ mod tests {
             .pointer("/lsp/clangd/binary")
             .cloned()
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn solution_view_follows_the_engine_and_keeps_the_users_changes() {
+        let (dir, project, engine) = fixture();
+        let path = dir.path().join("settings.json");
+        let old_engine = "C:\\UE_5.3\\Engine";
+        fs::write(
+            &path,
+            json!({ "solution_view": {
+                "name": "My Game",
+                "show": ["Tools"],
+                "files": ["*.lua"],
+                "folders": { old_engine: {}, "D:/Library": {} },
+            } })
+            .to_string(),
+        )
+        .unwrap();
+
+        write_solution_view(&path, &project, &engine).unwrap();
+        write_solution_view(&path, &project, &engine).unwrap();
+
+        let settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let view = &settings["solution_view"];
+        assert_eq!(view["name"], "My Game");
+        let show = view["show"].as_array().unwrap();
+        assert_eq!(show.len(), 8);
+        assert!(show.contains(&json!("Tools")) && show.contains(&json!("Source")));
+        assert_eq!(view["files"].as_array().unwrap().len(), 8);
+        let folders = view["folders"].as_object().unwrap();
+        assert!(!folders.contains_key(old_engine));
+        assert!(folders.contains_key("D:/Library"));
+        let engine_folder = path_string(&engine.root.join("Engine"));
+        assert_eq!(folders[&engine_folder]["name"], "Engine 5.4");
     }
 
     #[test]

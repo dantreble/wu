@@ -154,6 +154,7 @@ pub struct LocalWorktree {
     settings: WorktreeSettings,
     share_private_files: bool,
     scanning_enabled: bool,
+    load_on_demand: bool,
     force_defer_watch: bool,
 }
 
@@ -492,7 +493,51 @@ impl Worktree {
         worktree_id: WorktreeId,
         cx: &mut AsyncApp,
     ) -> Result<Entity<Self>> {
-        let abs_path = path.into();
+        Self::new_local(
+            path.into(),
+            visible,
+            fs,
+            next_entry_id,
+            scanning_enabled,
+            false,
+            worktree_id,
+            cx,
+        )
+        .await
+    }
+
+    /// An invisible worktree that reads each directory the first time it is expanded
+    /// or a file in it is opened, for folders too large to scan.
+    pub async fn local_on_demand(
+        path: impl Into<Arc<Path>>,
+        fs: Arc<dyn Fs>,
+        next_entry_id: Arc<AtomicUsize>,
+        worktree_id: WorktreeId,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
+        Self::new_local(
+            path.into(),
+            false,
+            fs,
+            next_entry_id,
+            true,
+            true,
+            worktree_id,
+            cx,
+        )
+        .await
+    }
+
+    async fn new_local(
+        abs_path: Arc<Path>,
+        visible: bool,
+        fs: Arc<dyn Fs>,
+        next_entry_id: Arc<AtomicUsize>,
+        scanning_enabled: bool,
+        load_on_demand: bool,
+        worktree_id: WorktreeId,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
         let metadata = fs
             .metadata(&abs_path)
             .await
@@ -611,6 +656,7 @@ impl Worktree {
                 visible,
                 settings,
                 scanning_enabled,
+                load_on_demand,
                 force_defer_watch: false,
             };
             worktree.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
@@ -1357,7 +1403,10 @@ impl LocalWorktree {
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
         let track_git_repositories = self.visible;
-        let settings = self.settings.clone();
+        let mut settings = self.settings.clone();
+        if self.load_on_demand {
+            settings.file_scan_depth = Some(1);
+        }
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
             let abs_path = snapshot.abs_path.as_path().to_path_buf();

@@ -31,6 +31,7 @@ pub struct ProjectPanelSettings {
     pub show_diagnostics: ShowDiagnostics,
     pub hide_root: bool,
     pub hide_hidden: bool,
+    pub solution_view: bool,
     pub drag_and_drop: bool,
     pub auto_open: AutoOpenSettings,
     pub open_mode: ProjectPanelOpenMode,
@@ -133,6 +134,7 @@ impl Settings for ProjectPanelSettings {
             show_diagnostics: project_panel.show_diagnostics.unwrap(),
             hide_root: project_panel.hide_root.unwrap(),
             hide_hidden: project_panel.hide_hidden.unwrap(),
+            solution_view: project_panel.solution_view.unwrap(),
             drag_and_drop: project_panel.drag_and_drop.unwrap(),
             auto_open: {
                 let auto_open = project_panel.auto_open.unwrap();

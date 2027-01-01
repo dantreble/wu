@@ -984,6 +984,9 @@
     "hide_root": false,
     // Whether to hide the hidden entries in the project panel.
     "hide_hidden": false,
+    // Whether to show only the files named by a project's "solution_view"
+    // setting, where it has one.
+    "solution_view": true,
     // Whether files open with a single click or a double click.
     // This setting can take two values:
     //
@@ -2347,6 +2350,14 @@
   // with the first file in that language. Project-wide features such as symbol
   // search then work right away. For example: ["C++"]
   "start_language_servers_on_open": [],
+  // What the project panel's Solution view shows for a folder. Meant for project
+  // settings; without it, the panel shows every file. For example:
+  //   "solution_view": {
+  //     "name": "My Game",
+  //     "show": ["*.uproject", "Config", "Source"],
+  //     "files": ["*.{h,cpp,cs,ini}"],
+  //     "folders": { "C:/UnrealEngine/Engine": { "show": ["Source"] } }
+  //   }
   // LSP Specific settings.
   "lsp": {
     // Specify the LSP name as a key here.

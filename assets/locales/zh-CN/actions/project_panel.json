@@ -179,6 +179,10 @@
     "name": "切换显示隐藏文件",
     "description": "切换是否显示隐藏文件。"
   },
+  "project_panel::ToggleSolutionView": {
+    "name": "切换解决方案视图",
+    "description": "在项目的解决方案视图和所有文件之间切换。"
+  },
   "project_panel::Trash": {
     "name": "移到废纸篓",
     "description": "将所选文件或文件夹移到系统废纸篓。"

@@ -4699,7 +4699,7 @@ fn window_and_layout_page() -> SettingsPage {
 }
 
 fn panels_page() -> SettingsPage {
-    fn project_panel_section() -> [SettingsPageItem; 31] {
+    fn project_panel_section() -> [SettingsPageItem; 32] {
         [
             SettingsPageItem::SectionHeader(n!("Project Panel")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5291,6 +5291,30 @@ fn panels_page() -> SettingsPage {
                             .project_panel
                             .get_or_insert_default()
                             .hide_hidden = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Solution View"),
+                description: n!(
+                    "Whether to show only the files named by a project's solution_view setting, where it has one."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("project_panel.solution_view"),
+                    pick: |settings_content| {
+                        settings_content
+                            .project_panel
+                            .as_ref()?
+                            .solution_view
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .project_panel
+                            .get_or_insert_default()
+                            .solution_view = value;
                     },
                 }),
                 metadata: None,

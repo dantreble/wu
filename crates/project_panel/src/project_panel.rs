@@ -1,5 +1,6 @@
 mod file_info_modal;
 pub mod project_panel_settings;
+mod solution_view;
 mod undo;
 mod utils;
 
@@ -45,10 +46,11 @@ use rayon::slice::ParallelSliceMut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    DockSide, ProjectPanelEntrySpacing, ProjectPanelOpenMode, Settings, SettingsStore,
-    ShowDiagnostics, ShowIndentGuides, update_settings_file,
+    DockSide, ProjectPanelEntrySpacing, ProjectPanelOpenMode, Settings, SettingsLocation,
+    SettingsStore, ShowDiagnostics, ShowIndentGuides, update_settings_file,
 };
 use smallvec::SmallVec;
+use solution_view::{SolutionFilter, SolutionFolder, SolutionViewSettings};
 use std::{
     any::TypeId,
     cell::OnceCell,
@@ -64,7 +66,8 @@ use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
     IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, ToggleButtonGroup,
+    ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -81,7 +84,7 @@ use workspace::{
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
     open_file_permalink,
 };
-use worktree::CreatedEntry;
+use worktree::{CreatedEntry, Snapshot};
 use wu_actions::{
     project_panel::{Toggle, ToggleFocus},
     workspace::OpenWithSystem,
@@ -152,6 +155,11 @@ impl State {
 
 pub struct ProjectPanel {
     project: Entity<Project>,
+    /// The `solution_view` settings of the project's folders, where they have one.
+    solution_views: HashMap<WorktreeId, SolutionViewSettings>,
+    /// The other folders those settings list. Only these handles keep them open.
+    solution_folders: Vec<(Entity<Worktree>, SolutionFolder)>,
+    open_solution_folders: Task<()>,
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
@@ -434,6 +442,8 @@ actions!(
         ToggleHideGitIgnore,
         /// Toggles visibility of hidden files.
         ToggleHideHidden,
+        /// Switches between the project's Solution view and all files.
+        ToggleSolutionView,
         /// Starts a new search in the selected directory.
         NewSearchInDirectory,
         /// Unfolds the selected directory.
@@ -558,6 +568,11 @@ pub fn init(cx: &mut App) {
                         .unwrap_or(false),
                 );
             })
+        });
+
+        workspace.register_action(|workspace, _: &ToggleSolutionView, _, cx| {
+            let solution_view = !ProjectPanelSettings::get_global(cx).solution_view;
+            set_solution_view(workspace.app_state().fs.clone(), solution_view, cx);
         });
 
         workspace.register_action(|workspace, action: &CollapseAllEntries, window, cx| {
@@ -822,12 +837,16 @@ impl ProjectPanel {
                     }
                     project::Event::WorktreeRemoved(id) => {
                         this.state.expanded_dir_ids.remove(id);
+                        this.update_solution_views(window, cx);
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
                     project::Event::WorktreeUpdatedEntries(_, _)
                     | project::Event::WorktreeAdded(_)
                     | project::Event::WorktreeOrderChanged => {
+                        if !matches!(event, project::Event::WorktreeUpdatedEntries(_, _)) {
+                            this.update_solution_views(window, cx);
+                        }
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
@@ -891,6 +910,7 @@ impl ProjectPanel {
             let mut project_panel_settings = *ProjectPanelSettings::get_global(cx);
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let new_settings = *ProjectPanelSettings::get_global(cx);
+                this.update_solution_views(window, cx);
                 if project_panel_settings != new_settings {
                     if project_panel_settings.hide_gitignore != new_settings.hide_gitignore {
                         this.update_visible_entries(None, false, false, window, cx);
@@ -899,6 +919,9 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
                     if project_panel_settings.hide_hidden != new_settings.hide_hidden {
+                        this.update_visible_entries(None, false, false, window, cx);
+                    }
+                    if project_panel_settings.solution_view != new_settings.solution_view {
                         this.update_visible_entries(None, false, false, window, cx);
                     }
                     if project_panel_settings.sort_mode != new_settings.sort_mode {
@@ -940,6 +963,9 @@ impl ProjectPanel {
                 scroll_handle,
                 mouse_down: false,
                 hover_expand_task: None,
+                solution_views: Default::default(),
+                solution_folders: Default::default(),
+                open_solution_folders: Task::ready(()),
                 previous_drag_position: None,
                 sticky_items_count: 0,
                 state: State {
@@ -956,6 +982,7 @@ impl ProjectPanel {
                 update_visible_entries_task: Default::default(),
                 undo_manager: UndoManager::new(workspace.weak_handle(), weak_project_panel, &cx),
             };
+            this.update_solution_views(window, cx);
             this.update_visible_entries(None, false, false, window, cx);
 
             this
@@ -1177,8 +1204,8 @@ impl ProjectPanel {
             let worktree = worktree.read(cx);
             let is_root = Some(entry) == worktree.root_entry();
             let is_dir = entry.is_dir();
-            let is_foldable = auto_fold_dirs && self.is_foldable(entry, worktree);
-            let is_unfoldable = auto_fold_dirs && self.is_unfoldable(entry, worktree);
+            let is_foldable = auto_fold_dirs && self.is_foldable(entry, worktree, cx);
+            let is_unfoldable = auto_fold_dirs && self.is_unfoldable(entry, worktree, cx);
             let is_read_only = project.is_read_only(cx);
             let is_remote = project.is_remote();
             let is_local = project.is_local() || project.is_via_wsl_with_host_interop(cx);
@@ -1188,9 +1215,11 @@ impl ProjectPanel {
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
-            let visible_worktrees_count = project.visible_worktrees(cx).count();
+            let is_solution_folder = !worktree.is_visible();
+            let visible_worktrees_count = self.displayed_worktrees(cx).len();
             let should_hide_rename = is_root
                 && (cfg!(target_os = "windows")
+                    || is_solution_folder
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
 
@@ -1262,7 +1291,7 @@ impl ProjectPanel {
                             .when(is_svg, |menu| {
                                 menu.action(t!("Open SVG Preview"), Box::new(OpenSvgPreview))
                             })
-                            .when(is_dir, |menu| {
+                            .when(is_dir && !is_solution_folder, |menu| {
                                 menu.separator()
                                     .action(t!("Find in Folder…"), Box::new(NewSearchInDirectory))
                             })
@@ -1342,7 +1371,7 @@ impl ProjectPanel {
                             .when(!is_root, |menu| {
                                 menu.action(t!("Delete"), Box::new(Trash { skip_prompt: false }))
                             })
-                            .when(is_root, |menu| {
+                            .when(is_root && !is_solution_folder, |menu| {
                                 menu.separator()
                                     .action(
                                         t!("Add Folders to Project…"),
@@ -1361,7 +1390,7 @@ impl ProjectPanel {
                                         Box::new(CollapseSelectedEntryAndChildren),
                                     )
                             })
-                            .when(is_dir && is_root, |menu| {
+                            .when(is_dir && is_root && !is_solution_folder, |menu| {
                                 menu.separator()
                                     .action(t!("Expand All"), Box::new(ExpandAllEntries))
                                     .action(t!("Collapse All"), Box::new(CollapseAllEntries))
@@ -1504,35 +1533,29 @@ impl ProjectPanel {
         false
     }
 
-    fn is_unfoldable(&self, entry: &Entry, worktree: &Worktree) -> bool {
+    fn is_unfoldable(&self, entry: &Entry, worktree: &Worktree, cx: &App) -> bool {
         if !entry.is_dir() || self.state.unfolded_dir_ids.contains(&entry.id) {
             return false;
         }
 
-        if let Some(parent_path) = entry.path.parent() {
-            let snapshot = worktree.snapshot();
-            let mut child_entries = snapshot.child_entries(parent_path);
-            if let Some(child) = child_entries.next()
-                && child_entries.next().is_none()
-            {
-                return child.kind.is_dir();
-            }
-        };
-        false
+        let snapshot = worktree.snapshot();
+        entry
+            .path
+            .parent()
+            .and_then(|parent| snapshot.entry_for_path(parent))
+            .is_some_and(|parent| {
+                let filter = self.solution_filter(worktree.id(), cx);
+                Self::foldable_child(parent, &snapshot, filter).is_some()
+            })
     }
 
-    fn is_foldable(&self, entry: &Entry, worktree: &Worktree) -> bool {
-        if entry.is_dir() {
-            let snapshot = worktree.snapshot();
+    fn is_foldable(&self, entry: &Entry, worktree: &Worktree, cx: &App) -> bool {
+        let filter = self.solution_filter(worktree.id(), cx);
+        entry.is_dir() && Self::foldable_child(entry, &worktree.snapshot(), filter).is_some()
+    }
 
-            let mut child_entries = snapshot.child_entries(&entry.path);
-            if let Some(child) = child_entries.next()
-                && child_entries.next().is_none()
-            {
-                return child.kind.is_dir();
-            }
-        }
-        false
+    fn solution_filter(&self, worktree_id: WorktreeId, cx: &App) -> Option<&SolutionFilter> {
+        self.solution_folder(worktree_id, cx)?.filter.as_ref()
     }
 
     fn expand_selected_entry(
@@ -1725,7 +1748,14 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let roots = self.all_worktree_roots(cx);
+        let roots = self
+            .displayed_worktrees(cx)
+            .into_iter()
+            .filter_map(|(worktree, _)| {
+                let worktree = worktree.read(cx);
+                Some((worktree.id(), worktree.root_entry()?.id))
+            })
+            .collect();
         self.collapse_worktree_roots(roots, window, cx);
     }
 
@@ -2648,8 +2678,7 @@ impl ProjectPanel {
 
                 if Some(entry) == worktree.read(cx).root_entry() {
                     let settings = ProjectPanelSettings::get_global(cx);
-                    let visible_worktrees_count =
-                        self.project.read(cx).visible_worktrees(cx).count();
+                    let visible_worktrees_count = self.displayed_worktrees(cx).len();
                     if settings.hide_root && visible_worktrees_count == 1 {
                         return;
                     }
@@ -4750,6 +4779,143 @@ impl ProjectPanel {
         Some((worktree, entry))
     }
 
+    fn update_solution_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.project.read(cx);
+        let mut solution_views = HashMap::default();
+        let mut folders = Vec::new();
+        for worktree in project.visible_worktrees(cx) {
+            let worktree = worktree.read(cx);
+            let location = SettingsLocation {
+                worktree_id: worktree.id(),
+                path: RelPath::empty(),
+            };
+            let settings = SolutionViewSettings::get(Some(location), cx);
+            if !settings.is_configured() {
+                continue;
+            }
+            if worktree.is_local() {
+                folders.extend(
+                    settings
+                        .folders
+                        .iter()
+                        .map(|(path, folder)| (worktree.abs_path().join(path), folder.clone())),
+                );
+            }
+            solution_views.insert(worktree.id(), settings.clone());
+        }
+        if self.solution_views == solution_views {
+            return;
+        }
+        let worktree_store = project.worktree_store();
+        self.solution_views = solution_views;
+        self.update_visible_entries(None, false, false, window, cx);
+
+        self.open_solution_folders = cx.spawn_in(window, async move |this, cx| {
+            let mut opened = Vec::new();
+            for (path, folder) in folders {
+                let worktree = worktree_store.update(cx, |worktree_store, cx| {
+                    worktree_store.open_folder_on_demand(path, cx)
+                });
+                if let Some(worktree) = worktree.await.log_err() {
+                    opened.push((worktree, folder));
+                }
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.solution_folders = opened;
+                this.update_visible_entries(None, false, false, window, cx);
+            })
+            .ok();
+        });
+    }
+
+    fn shows_solution_view(&self, cx: &App) -> bool {
+        !self.solution_views.is_empty() && ProjectPanelSettings::get_global(cx).solution_view
+    }
+
+    /// The top-level folders in the panel, with what to show of each.
+    fn displayed_worktrees(&self, cx: &App) -> Vec<(Entity<Worktree>, SolutionFolder)> {
+        let project = self.project.read(cx);
+        let solution_view = self.shows_solution_view(cx);
+        let mut worktrees = project
+            .visible_worktrees(cx)
+            .map(|worktree| {
+                let folder = self
+                    .solution_views
+                    .get(&worktree.read(cx).id())
+                    .filter(|_| solution_view)
+                    .map(|settings| settings.root.clone())
+                    .unwrap_or_default();
+                (worktree, folder)
+            })
+            .collect::<Vec<_>>();
+        if solution_view {
+            worktrees.extend(
+                self.solution_folders
+                    .iter()
+                    .filter(|(worktree, _)| {
+                        let worktree = worktree.read(cx);
+                        project.worktree_for_id(worktree.id(), cx).is_some()
+                            && !project
+                                .visible_worktrees(cx)
+                                .any(|visible| visible.read(cx).abs_path() == worktree.abs_path())
+                    })
+                    .cloned(),
+            );
+        }
+        worktrees
+    }
+
+    fn solution_folder(&self, worktree_id: WorktreeId, cx: &App) -> Option<&SolutionFolder> {
+        if !self.shows_solution_view(cx) {
+            return None;
+        }
+        self.solution_views
+            .get(&worktree_id)
+            .map(|settings| &settings.root)
+            .or_else(|| {
+                self.solution_folders
+                    .iter()
+                    .find(|(worktree, _)| worktree.read(cx).id() == worktree_id)
+                    .map(|(_, folder)| folder)
+            })
+    }
+
+    /// The folder in `entry` that auto-folding would merge with it: its only
+    /// child, leaving out what the Solution view hides.
+    fn foldable_child<'a>(
+        entry: &'a Entry,
+        snapshot: &'a Snapshot,
+        filter: Option<&SolutionFilter>,
+    ) -> Option<&'a Entry> {
+        let mut children = snapshot
+            .child_entries(&entry.path)
+            .filter(|child| filter.is_none_or(|filter| filter.shows(child, snapshot)));
+        let child = children.next()?;
+        (children.next().is_none() && child.kind.is_dir()).then_some(child)
+    }
+
+    fn render_solution_switch(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let solution_view = ProjectPanelSettings::get_global(cx).solution_view;
+        let button = |label, value: bool| {
+            ToggleButtonSimple::new(
+                label,
+                cx.listener(move |this, _, _, cx| {
+                    set_solution_view(this.fs.clone(), value, cx);
+                }),
+            )
+        };
+        h_flex().flex_none().w_full().px_2().py_1().child(
+            ToggleButtonGroup::single_row(
+                "solution-view",
+                [button(t!("Solution"), true), button(t!("All Files"), false)],
+            )
+            .style(ToggleButtonGroupStyle::Outlined)
+            .label_size(LabelSize::Small)
+            .full_width()
+            .selected_index(if solution_view { 0 } else { 1 }),
+        )
+    }
+
     fn expand_to_selection(&mut self, cx: &mut Context<Self>) -> Option<()> {
         let (worktree, entry) = self.selected_entry(cx)?;
         let expanded_dir_ids = self
@@ -4858,9 +5024,10 @@ impl ProjectPanel {
             .map(|entry| entry.id);
         let mut max_width_item = None;
 
-        let visible_worktrees: Vec<_> = project
-            .visible_worktrees(cx)
-            .map(|worktree| worktree.read(cx).snapshot())
+        let visible_worktrees: Vec<_> = self
+            .displayed_worktrees(cx)
+            .into_iter()
+            .map(|(worktree, folder)| (worktree.read(cx).snapshot(), folder.filter))
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
         let hide_hidden = settings.hide_hidden;
@@ -4868,7 +5035,7 @@ impl ProjectPanel {
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
             let new_state = cx
                 .background_spawn(async move {
-                    for worktree_snapshot in visible_worktrees {
+                    for (worktree_snapshot, filter) in visible_worktrees {
                         let worktree_id = worktree_snapshot.id();
 
                         let mut new_entry_parent_id = None;
@@ -4886,11 +5053,24 @@ impl ProjectPanel {
                         }
 
                         let mut visible_worktree_entries = Vec::new();
-                        let mut entry_iter =
-                            GitTraversal::new(&repo_snapshots, worktree_snapshot.entries(true, 0));
+                        let shown_repo_snapshots = filter.as_ref().map(|filter| {
+                            filter.shown_statuses(&repo_snapshots, &worktree_snapshot)
+                        });
+                        let mut entry_iter = GitTraversal::new(
+                            shown_repo_snapshots.as_ref().unwrap_or(&repo_snapshots),
+                            worktree_snapshot.entries(true, 0),
+                        );
                         let mut auto_folded_ancestors = vec![];
                         let worktree_abs_path = worktree_snapshot.abs_path();
                         while let Some(entry) = entry_iter.entry() {
+                            if let Some(filter) = &filter
+                                && !filter.shows(entry.entry, &worktree_snapshot)
+                            {
+                                if !entry_iter.advance_to_sibling() {
+                                    entry_iter.advance();
+                                }
+                                continue;
+                            }
                             if hide_root && Some(entry.entry) == worktree_snapshot.root_entry() {
                                 if new_entry_parent_id == Some(entry.id) {
                                     visible_worktree_entries.push(Self::create_new_git_entry(
@@ -4908,12 +5088,13 @@ impl ProjectPanel {
                                 if !new_state.is_unfolded(&entry.id)
                                     && let Some(root_path) = worktree_snapshot.root_entry()
                                 {
-                                    let mut child_entries =
-                                        worktree_snapshot.child_entries(&entry.path);
-                                    if let Some(child) = child_entries.next()
-                                        && entry.path != root_path.path
-                                        && child_entries.next().is_none()
-                                        && child.kind.is_dir()
+                                    if entry.path != root_path.path
+                                        && Self::foldable_child(
+                                            entry.entry,
+                                            &worktree_snapshot,
+                                            filter.as_ref(),
+                                        )
+                                        .is_some()
                                     {
                                         entry_iter.advance();
 
@@ -7529,7 +7710,13 @@ impl ProjectPanel {
         let (depth, difference) =
             ProjectPanel::calculate_depth_and_difference(entry, entries_paths);
 
-        let filename = if difference > 1 {
+        let filename = if entry.path.is_empty()
+            && let Some(name) = self
+                .solution_folder(worktree_id, cx)
+                .and_then(|folder| folder.name.clone())
+        {
+            name
+        } else if difference > 1 {
             entry
                 .path
                 .last_n_components(difference)
@@ -8102,6 +8289,9 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .when(!self.solution_views.is_empty(), |this| {
+                            this.child(self.render_solution_switch(&*cx))
+                        })
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
@@ -8772,6 +8962,12 @@ fn cmp_worktree_entries(
     let a = (&*a.path, a.is_file());
     let b = (&*b.path, b.is_file());
     util::paths::compare_rel_paths_by(a, b, (*mode).into(), (*order).into())
+}
+
+fn set_solution_view(fs: Arc<dyn Fs>, solution_view: bool, cx: &App) {
+    update_settings_file(fs, cx, move |settings, _| {
+        settings.project_panel.get_or_insert_default().solution_view = Some(solution_view);
+    });
 }
 
 fn is_unreal_project(worktree: &Worktree) -> bool {
