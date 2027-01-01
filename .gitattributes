@@ -3,3 +3,6 @@
 
 # Ensure the WSL script always has LF line endings, even on Windows
 crates/wu/resources/windows/zed.sh text eol=lf
+
+# git apply needs these exactly as written, even on Windows
+*.patch -text
