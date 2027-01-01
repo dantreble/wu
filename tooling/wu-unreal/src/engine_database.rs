@@ -748,7 +748,13 @@ pub fn add_precompiled_headers(
             continue;
         };
         // After the module's Definitions.h, which the header needs.
-        response.extend(lines.iter().cloned());
+        // UnrealBuildTool itself adds a private one to some generated files.
+        let missing: Vec<String> = lines
+            .iter()
+            .filter(|line| !response.contains(line))
+            .cloned()
+            .collect();
+        response.extend(missing);
         fs::write(&response_file, response.join("\n"))
             .with_context(|| format!("writing {}", response_file.display()))?;
         changed.insert(response_file);
@@ -835,10 +841,16 @@ impl<'a> SharedHeaders<'a> {
             .iter()
             .filter_map(|(name, module)| {
                 let header = module.shared_pch.as_deref().filter(|path| path.is_file())?;
+                // Engine still reaches UnrealEd through other editor modules, and
+                // would then count as building on as many headers as UnrealEd.
+                let mut dependencies = precompiled_header_dependencies(export, name, false);
+                for circular in &module.circularly_referenced_modules {
+                    dependencies.remove(circular.as_str());
+                }
                 Some(SharedHeader {
                     owner: name,
                     header,
-                    dependencies: precompiled_header_dependencies(export, name),
+                    dependencies,
                 })
             })
             .collect();
@@ -851,7 +863,7 @@ impl<'a> SharedHeaders<'a> {
     }
 
     fn choose(&self, export: &TargetExport, module: &str) -> Option<(&'a str, &'a Path)> {
-        let dependencies = precompiled_header_dependencies(export, module);
+        let dependencies = precompiled_header_dependencies(export, module, true);
         self.candidates
             .iter()
             .find(|shared| {
@@ -862,13 +874,17 @@ impl<'a> SharedHeaders<'a> {
 }
 
 /// Every module `name` can include from, as `GetAllDependencyModulesForPCH`
-/// finds them: its private dependencies count, but not those of others.
-fn precompiled_header_dependencies<'a>(export: &'a TargetExport, name: &str) -> HashSet<&'a str> {
+/// finds them. Private dependencies count only for `name` itself.
+fn precompiled_header_dependencies<'a>(
+    export: &'a TargetExport,
+    name: &str,
+    include_private: bool,
+) -> HashSet<&'a str> {
     let mut found = HashSet::new();
     let Some((name, module)) = export.modules().get_key_value(name) else {
         return found;
     };
-    let mut queue = VecDeque::from([(name.as_str(), module, true)]);
+    let mut queue = VecDeque::from([(name.as_str(), module, include_private)]);
     while let Some((name, module, include_private)) = queue.pop_front() {
         let private = include_private
             .then_some(&module.private_dependency_modules)
@@ -1233,23 +1249,22 @@ mod tests {
         let game = root.join("Game/Source");
         let export: TargetExport = serde_json::from_value(json!({ "Modules": {
             "Core": shared("Core", json!([])),
-            "Engine": shared("Engine", json!(["Core", "UnrealEd"])),
+            "Engine": shared("Engine", json!(["Core", "UnrealEd", "Tools"])),
             "UnrealEd": shared("UnrealEd", json!(["Engine", "Core"])),
             "Tools": {
                 "Directory": source.join("Tools"),
                 "PublicDependencyModules": ["UnrealEd"],
             },
-            // Reaches UnrealEd through another module, as most game code does.
+            // Engine reaches UnrealEd both directly and through Tools, as in Unreal.
             "Game": {
                 "Directory": game.join("Game"),
                 "PCHUsage": "UseExplicitOrSharedPCHs",
-                "PrivateDependencyModules": ["Engine", "Tools"],
+                "PrivateDependencyModules": ["Engine"],
             },
-            // Engine's own circular reference must not lead to UnrealEd.
             "Runtime": {
                 "Directory": game.join("Runtime"),
                 "PCHUsage": "UseSharedPCHs",
-                "PublicDependencyModules": ["Engine"],
+                "PublicDependencyModules": ["Core"],
             },
             "Plain": {
                 "Directory": game.join("Plain"),
@@ -1295,7 +1310,7 @@ mod tests {
         assert_eq!(forced_includes("Game", generated), unreal_ed);
         assert_eq!(
             forced_includes("Runtime", game.join("Runtime/A.cpp")),
-            ["Engine.Includes.rsp", "EngineSharedPCH.h"]
+            ["Core.Includes.rsp", "CoreSharedPCH.h"]
         );
         assert_eq!(
             forced_includes("Pack", plugin.join("Pack/A.cpp")),
