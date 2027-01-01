@@ -5053,8 +5053,13 @@ impl ProjectPanel {
                         }
 
                         let mut visible_worktree_entries = Vec::new();
-                        let mut entry_iter =
-                            GitTraversal::new(&repo_snapshots, worktree_snapshot.entries(true, 0));
+                        let shown_repo_snapshots = filter.as_ref().map(|filter| {
+                            filter.shown_statuses(&repo_snapshots, &worktree_snapshot)
+                        });
+                        let mut entry_iter = GitTraversal::new(
+                            shown_repo_snapshots.as_ref().unwrap_or(&repo_snapshots),
+                            worktree_snapshot.entries(true, 0),
+                        );
                         let mut auto_folded_ancestors = vec![];
                         let worktree_abs_path = worktree_snapshot.abs_path();
                         while let Some(entry) = entry_iter.entry() {

@@ -5,6 +5,7 @@ use editor::{Editor, MultiBufferOffset};
 use git::{
     Oid,
     repository::{InitialGraphCommitData, LogSource, RepoPath},
+    status::FileStatus,
 };
 use gpui::{
     AnyWindowHandle, Empty, Entity, InputEvent as _, KeyDownEvent, Keystroke, Size, TestAppContext,
@@ -11012,8 +11013,9 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
             "Config": { "Game.ini": "" },
             "Content": { "Python": { "init.py": "" }, "Config": {}, "Maps": {} },
             "Missing": { "other": "" },
+            ".git": {},
             "Source": {
-                "Game": { "Game.cpp": "" },
+                "Game": { "Game.cpp": "", "Game.cpp.bak": "", "Game.h": "" },
                 "Notes": { "Old": { "old.patch": "" } },
             },
             "Tools": { "Source": { "tool.py": "" } },
@@ -11111,13 +11113,11 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
     let entries = visible_entries_as_strings(&panel, 0..30, cx);
     assert!(entries.iter().any(|entry| entry.contains("Base.ini")));
     assert!(entries.iter().any(|entry| entry.contains("Dense")));
-    assert!(
-        !entries
+    assert!(!entries.iter().any(|entry| {
+        ["BAK", "7z", "gitignore"]
             .iter()
-            .any(|entry| ["BAK", "7z", "gitignore"]
-                .iter()
-                .any(|hidden| entry.contains(hidden)))
-    );
+            .any(|hidden| entry.contains(hidden))
+    }));
 
     let set_solution_view = |value: bool, cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
@@ -11134,6 +11134,7 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
         visible_entries_as_strings(&panel, 0..30, cx),
         [
             "v game",
+            "    > .git",
             "    > .wu",
             "    > Config",
             "    > Content",
@@ -11145,6 +11146,43 @@ async fn test_solution_view(cx: &mut gpui::TestAppContext) {
             "      logs.txt",
         ]
     );
+
+    // Folders take their git status only from the files shown in them.
+    let source_status = |cx: &mut VisualTestContext| {
+        panel.read_with(cx, |panel, _| {
+            let game = &panel.state.visible_entries[0];
+            let source = game
+                .entries
+                .iter()
+                .find(|entry| entry.path.as_unix_str().starts_with("Source"))
+                .unwrap();
+            (game.entries[0].git_summary, source.git_summary)
+        })
+    };
+    let set_statuses = |statuses: &[(&str, FileStatus)], cx: &mut VisualTestContext| {
+        fs.set_status_for_repo(Path::new(path!("/game/.git")), statuses);
+        cx.run_until_parked();
+    };
+    let backup = ("Source/Game/Game.cpp.bak", FileStatus::Untracked);
+    set_statuses(&[backup], cx);
+    assert_eq!(source_status(cx).1.untracked, 1);
+    set_solution_view(true, cx);
+    assert_eq!(
+        source_status(cx),
+        (GitSummary::UNCHANGED, GitSummary::UNCHANGED)
+    );
+    set_statuses(&[backup, ("Source/Game/Game.h", FileStatus::Untracked)], cx);
+    fs.remove_file(
+        Path::new(path!("/game/Source/Game/Game.cpp")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    let (root, source) = source_status(cx);
+    assert_eq!(root, source);
+    assert_eq!((source.untracked, source.worktree.deleted), (1, 1));
+    set_solution_view(false, cx);
 
     // An expanded folder that the Solution view hides takes its contents along.
     toggle_expand_dir(&panel, "game/Tools/Source", cx);

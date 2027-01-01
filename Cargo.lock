@@ -9445,6 +9445,7 @@ dependencies = [
  "serde_json",
  "settings",
  "smallvec",
+ "sum_tree",
  "svg_preview",
  "tempfile",
  "theme",

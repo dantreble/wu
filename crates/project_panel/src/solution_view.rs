@@ -1,6 +1,8 @@
-use collections::BTreeMap;
+use collections::{BTreeMap, HashMap};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use project::git_store::{RepositoryId, RepositorySnapshot};
 use settings::{RegisterSetting, Settings};
+use sum_tree::SumTree;
 use util::{ResultExt as _, rel_path::RelPath};
 use worktree::{Entry, EntryKind, Snapshot};
 
@@ -101,36 +103,70 @@ impl SolutionFilter {
         if path.is_empty() {
             return true;
         }
-        let in_shown_folder = match &self.shown {
-            Some(shown) if shown.is_match(path.as_unix_str()) => {
-                // Named in the settings, so shown whatever its type.
-                return !entry.is_dir() || self.lists_folder(entry, snapshot);
-            }
-            Some(shown) => path
-                .ancestors()
-                .any(|path| shown.is_match(path.as_unix_str())),
-            None => true,
-        };
-        if in_shown_folder {
-            return if entry.is_dir() {
-                self.lists_folder(entry, snapshot)
-            } else {
-                self.lists_file(entry)
-            };
+        if !entry.is_dir() {
+            return self.shows_file(path);
         }
-        entry.is_dir()
-            && self.parents.is_match(path.as_unix_str())
+        let in_shown_folder = self.shown.as_ref().is_none_or(|shown| {
+            path.ancestors()
+                .any(|path| shown.is_match(path.as_unix_str()))
+        });
+        if in_shown_folder {
+            return self.lists_folder(entry, snapshot);
+        }
+        self.parents.is_match(path.as_unix_str())
             && snapshot
                 .child_entries(path)
                 .any(|child| self.shows(child, snapshot))
     }
 
+    /// The repositories without the changes to files that are not shown, so that
+    /// a folder's colour comes only from files the user can see in it.
+    pub fn shown_statuses(
+        &self,
+        repositories: &HashMap<RepositoryId, RepositorySnapshot>,
+        snapshot: &Snapshot,
+    ) -> HashMap<RepositoryId, RepositorySnapshot> {
+        let root = snapshot.abs_path();
+        repositories
+            .iter()
+            .map(|(id, repository)| {
+                let mut repository = repository.clone();
+                let statuses = repository
+                    .statuses_by_path
+                    .iter()
+                    .filter(|status| {
+                        let path = repository.repo_path_to_abs_path(&status.repo_path);
+                        snapshot
+                            .path_style()
+                            .strip_prefix(&path, root)
+                            .is_none_or(|path| self.shows_file(&path))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                repository.statuses_by_path = SumTree::from_iter(statuses, ());
+                (*id, repository)
+            })
+            .collect()
+    }
+
+    /// Goes by the path alone, so it also works for deleted files. A file named
+    /// in `show` is shown whatever its type.
+    fn shows_file(&self, path: &RelPath) -> bool {
+        let Some(shown) = &self.shown else {
+            return self.lists_file(path);
+        };
+        shown.is_match(path.as_unix_str())
+            || (self.lists_file(path)
+                && path
+                    .ancestors()
+                    .any(|path| shown.is_match(path.as_unix_str())))
+    }
+
     /// Files without an extension are always listed: some C++ headers have
     /// none, and a glob cannot name such files.
-    fn lists_file(&self, file: &Entry) -> bool {
+    fn lists_file(&self, path: &RelPath) -> bool {
         self.listed.as_ref().is_none_or(|listed| {
-            file.path
-                .file_name()
+            path.file_name()
                 .is_some_and(|name| !name.contains('.') || listed.is_match(name))
         })
     }
