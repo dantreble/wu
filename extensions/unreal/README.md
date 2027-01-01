@@ -18,8 +18,14 @@ To change this code, start with `tooling/wu-unreal/DEVELOPMENT.md`.
 
 ## Install
 
-On Windows, a package made with `script/package-unreal.ps1` needs no Rust: unzip
-it and run `install.cmd`, then skip to step 3. To install from source:
+On 64-bit Windows, download `wu-unreal-setup-x86_64.exe` from
+[this fork's releases](https://github.com/dantreble/wu/releases) and run it. It needs
+no administrator rights, and no Rust or clangd. It is not signed, so Windows may warn
+you: choose **More info**, then **Run anyway**. Then skip to step 4. You also need
+Unreal Engine and the Visual Studio C++ tools it builds with.
+
+The same release has a zip for PCs that do not allow installers: unzip it and run
+`install.cmd`, then skip to step 3. To install from source:
 
 1. Install the helper (needs Rust):
 

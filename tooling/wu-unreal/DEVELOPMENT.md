@@ -18,6 +18,7 @@ covers using it.
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
 | Extension | `extensions/unreal` |
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |
+| Installer, made from the zip's folder | `script/build-unreal-installer.ps1`, `tooling/wu-unreal/installer` |
 | `language_servers_for_folders` setting | `crates/project/src/lsp_store.rs` |
 | Solution view in the file tree | `crates/project_panel/src/solution_view.rs`, `update_solution_views` in `project_panel.rs`; `write_solution_view` in `tooling/wu-unreal/src/setup.rs` |
 | Folders read as they are opened | `open_folder_on_demand` in `crates/project/src/worktree_store.rs` |
