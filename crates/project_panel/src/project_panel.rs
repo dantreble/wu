@@ -1194,20 +1194,22 @@ impl ProjectPanel {
                     || (settings.hide_root && visible_worktrees_count == 1));
             let should_show_compare = !is_dir && self.file_abs_paths_to_diff(cx).is_some();
 
-            let (has_git_repo, has_history) = {
+            let (has_git_repo, has_history, is_svn) = {
                 let project_path = project::ProjectPath {
                     worktree_id,
                     path: entry.path.clone(),
                 };
                 let git_store = project.git_store().read(cx);
-                let has_git_repo = git_store
+                let repository = git_store
                     .repository_and_path_for_project_path(&project_path, cx)
-                    .is_some();
+                    .map(|(repository, _)| repository);
+                let has_git_repo = repository.is_some();
+                let is_svn = repository.is_some_and(|repository| repository.read(cx).is_svn());
                 let has_history = has_git_repo
                     && !git_store
                         .project_path_git_status(&project_path, cx)
                         .is_some_and(|status| status.is_created());
-                (has_git_repo, has_history)
+                (has_git_repo, has_history, is_svn)
             };
 
             let new_unreal_class = (project.is_local() && is_unreal_project(worktree)).then(|| {
@@ -1310,11 +1312,16 @@ impl ProjectPanel {
                                             Box::new(git::RestoreFile { skip_prompt: false }),
                                         )
                                     })
-                                    .action(t!("Add to .gitignore"), Box::new(git::AddToGitignore))
-                                    .action(
-                                        t!("Add to .git/info/exclude"),
-                                        Box::new(git::AddToGitInfoExclude),
-                                    )
+                                    .when(!is_svn, |menu| {
+                                        menu.action(
+                                            t!("Add to .gitignore"),
+                                            Box::new(git::AddToGitignore),
+                                        )
+                                        .action(
+                                            t!("Add to .git/info/exclude"),
+                                            Box::new(git::AddToGitInfoExclude),
+                                        )
+                                    })
                                     .when(has_history, |menu| {
                                         menu.action(t!("View History"), Box::new(git::FileHistory))
                                     })

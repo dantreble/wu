@@ -293,12 +293,7 @@ impl Render for CommitTooltip {
 
         let author_email = self.commit.author_email.clone();
 
-        let short_commit_id = self
-            .commit
-            .sha
-            .get(0..git::SHORT_SHA_LENGTH)
-            .map(|sha| sha.to_string().into())
-            .unwrap_or_else(|| self.commit.sha.clone());
+        let short_commit_id = SharedString::from(git::display_short_sha(&self.commit.sha));
         let full_sha = self.commit.sha.to_string();
         let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
         let absolute_timestamp = time_format::format_localized_timestamp(

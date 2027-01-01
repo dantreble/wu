@@ -444,6 +444,7 @@ fn git_panel_context_menu(
     has_new_changes: bool,
     has_untracked_files: bool,
     has_stash_items: bool,
+    is_svn: bool,
     group_by: GitPanelGroupBy,
     include_copy_paths: bool,
     focus_handle: FocusHandle,
@@ -470,30 +471,33 @@ fn git_panel_context_menu(
                 t!("Restore All Changes"),
                 RestoreTrackedFiles.boxed_clone(),
             )
-            .separator()
-            .action_disabled_when(
-                !(has_new_changes || has_tracked_changes),
-                t!("Stash All"),
-                StashAll.boxed_clone(),
-            )
-            // Offer the stash variant that matches how the list is currently grouped,
-            // so the menu mirrors the sections the user can actually see.
-            .when(group_by == GitPanelGroupBy::Status, |context_menu| {
-                context_menu.action_disabled_when(
-                    !has_tracked_changes,
-                    t!("Stash Tracked"),
-                    StashTracked.boxed_clone(),
-                )
+            .when(!is_svn, |context_menu| {
+                context_menu
+                    .separator()
+                    .action_disabled_when(
+                        !(has_new_changes || has_tracked_changes),
+                        t!("Stash All"),
+                        StashAll.boxed_clone(),
+                    )
+                    // Offer the stash variant that matches how the list is currently grouped,
+                    // so the menu mirrors the sections the user can actually see.
+                    .when(group_by == GitPanelGroupBy::Status, |context_menu| {
+                        context_menu.action_disabled_when(
+                            !has_tracked_changes,
+                            t!("Stash Tracked"),
+                            StashTracked.boxed_clone(),
+                        )
+                    })
+                    .when(group_by == GitPanelGroupBy::Staging, |context_menu| {
+                        context_menu.action_disabled_when(
+                            !has_staged_changes,
+                            t!("Stash Staged"),
+                            StashStaged.boxed_clone(),
+                        )
+                    })
+                    .action_disabled_when(!has_stash_items, t!("Stash Pop"), StashPop.boxed_clone())
+                    .action(t!("View Stash"), wu_actions::git::ViewStash.boxed_clone())
             })
-            .when(group_by == GitPanelGroupBy::Staging, |context_menu| {
-                context_menu.action_disabled_when(
-                    !has_staged_changes,
-                    t!("Stash Staged"),
-                    StashStaged.boxed_clone(),
-                )
-            })
-            .action_disabled_when(!has_stash_items, t!("Stash Pop"), StashPop.boxed_clone())
-            .action(t!("View Stash"), wu_actions::git::ViewStash.boxed_clone())
             .when(include_copy_paths, |context_menu| {
                 context_menu
                     .separator()
@@ -4426,6 +4430,11 @@ impl GitPanel {
             return;
         }
 
+        if self.is_svn(cx) && !self.has_staged_changes() {
+            error_spawn(&t!("No files are included in this commit"), window, cx);
+            return;
+        }
+
         let askpass = self.askpass_delegate("git commit", window, cx);
         let commit_message = self.custom_or_suggested_commit_message(window, cx);
 
@@ -6361,9 +6370,14 @@ impl GitPanel {
         };
 
         let is_push = matches!(action, RemoteAction::Push(_, _));
+        let is_svn = self.is_svn(cx);
 
         workspace.update(cx, |workspace, cx| {
-            let SuccessMessage { message, style } = remote_output::format_output(&action, info);
+            let SuccessMessage { message, style } = if is_svn {
+                remote_output::format_svn_output(info)
+            } else {
+                remote_output::format_output(&action, info)
+            };
             let workspace_weak = cx.weak_entity();
             let operation = action.name();
 
@@ -6624,6 +6638,10 @@ impl GitPanel {
             (false, t!("You must resolve conflicts before committing"))
         } else if !self.has_staged_changes() && !self.has_tracked_changes() && !self.amend_pending {
             (false, t!("No changes to commit"))
+        } else if self.is_svn(cx) && !self.has_staged_changes() {
+            // Every change starts out staged, so these were all left out on purpose, and a
+            // Subversion commit can't be undone once it's on the server.
+            (false, t!("No files are included in this commit"))
         } else if self.pending_commit.is_some() {
             (false, t!("Commit in progress"))
         } else if !self.has_commit_message(cx) {
@@ -6705,6 +6723,7 @@ impl GitPanel {
         let has_untracked_files = self.has_untracked_files();
         let has_stash_items = self.stash_entries.entries.len() > 0;
         let group_by = GitPanelSettings::get_global(cx).group_by;
+        let is_svn = self.is_svn(cx);
 
         let focus_handle = self.focus_handle.clone();
         let menu_open = self.changes_actions_menu_handle.is_deployed();
@@ -6724,6 +6743,7 @@ impl GitPanel {
                     has_new_changes,
                     has_untracked_files,
                     has_stash_items,
+                    is_svn,
                     group_by,
                     false,
                     focus_handle.clone(),
@@ -6739,19 +6759,28 @@ impl GitPanel {
     }
 
     fn render_git_changes_actions_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_svn = self.is_svn(cx);
         let (text, action, stage, tooltip) = if self.primary_changes_action_stages() {
             (
                 t!("Stage All"),
                 StageAll.boxed_clone(),
                 true,
-                "git add --all",
+                if is_svn {
+                    t!("Include every change in the next commit")
+                } else {
+                    "git add --all".into()
+                },
             )
         } else {
             (
                 t!("Unstage All"),
                 UnstageAll.boxed_clone(),
                 false,
-                "git reset",
+                if is_svn {
+                    t!("Leave every change out of the next commit")
+                } else {
+                    "git reset".into()
+                },
             )
         };
 
@@ -6995,7 +7024,9 @@ impl GitPanel {
     }
 
     pub(crate) fn render_remote_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let branch = self.active_repository.as_ref()?.read(cx).branch.clone();
+        let repository = self.active_repository.as_ref()?.read(cx);
+        let branch = repository.branch.clone();
+        let is_svn = repository.is_svn();
         if !self.can_push_and_pull(cx) {
             return None;
         }
@@ -7011,6 +7042,7 @@ impl GitPanel {
                         &branch,
                         focus_handle,
                         true,
+                        is_svn,
                         self.pending_remote_operation,
                         self.remote_action_menu_handle.clone(),
                     ))
@@ -7206,7 +7238,12 @@ impl GitPanel {
 
     fn render_commit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (can_commit, tooltip) = self.configure_commit_button(cx);
-        let title = self.commit_button_title();
+        let is_svn = self.is_svn(cx);
+        let title = if is_svn {
+            t!("Commit")
+        } else {
+            self.commit_button_title()
+        };
         let commit_tooltip_focus_handle = self.commit_editor.focus_handle(cx);
         let options = self.commit_options();
         let amend = options.amend;
@@ -7255,12 +7292,16 @@ impl GitPanel {
                                 Tooltip::with_meta_in(
                                     tooltip.clone(),
                                     Some(&git::Commit),
-                                    format!(
-                                        "git commit{}{}{}",
-                                        if amend { " --amend" } else { "" },
-                                        if signoff { " --signoff" } else { "" },
-                                        if no_verify { " --no-verify" } else { "" }
-                                    ),
+                                    if is_svn {
+                                        "svn commit".to_string()
+                                    } else {
+                                        format!(
+                                            "git commit{}{}{}",
+                                            if amend { " --amend" } else { "" },
+                                            if signoff { " --signoff" } else { "" },
+                                            if no_verify { " --no-verify" } else { "" }
+                                        )
+                                    },
                                     &handle.clone(),
                                     cx,
                                 )
@@ -7269,12 +7310,16 @@ impl GitPanel {
                             }
                         }
                     }),
-                self.render_git_commit_menu(
-                    ElementId::Name(format!("split-button-right-{}", title).into()),
-                    Some(commit_tooltip_focus_handle),
-                    cx,
-                )
-                .into_any_element(),
+                if is_svn {
+                    Empty.into_any_element()
+                } else {
+                    self.render_git_commit_menu(
+                        ElementId::Name(format!("split-button-right-{}", title).into()),
+                        Some(commit_tooltip_focus_handle),
+                        cx,
+                    )
+                    .into_any_element()
+                },
             ))
     }
 
@@ -7313,6 +7358,7 @@ impl GitPanel {
         let active_repository = self.active_repository.as_ref()?;
         let branch = active_repository.read(cx).branch.as_ref()?;
         let commit = branch.most_recent_commit.as_ref()?.clone();
+        let is_svn = active_repository.read(cx).is_svn();
         let workspace = self.workspace.clone();
         let this = cx.entity();
 
@@ -7392,20 +7438,25 @@ impl GitPanel {
                                     ),
                             )
                         })
-                        .child(
-                            IconButton::new("git-graph-button", IconName::GitGraph)
-                                .icon_size(IconSize::Small)
-                                .tooltip(|_window, cx| {
-                                    Tooltip::for_action(
-                                        t!("Open Git Graph"),
-                                        &crate::git_graph::Open,
-                                        cx,
-                                    )
-                                })
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
-                                }),
-                        ),
+                        .when(!is_svn, |this| {
+                            this.child(
+                                IconButton::new("git-graph-button", IconName::GitGraph)
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(|_window, cx| {
+                                        Tooltip::for_action(
+                                            t!("Open Git Graph"),
+                                            &crate::git_graph::Open,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(
+                                            crate::git_graph::Open.boxed_clone(),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                        }),
                 ),
         )
     }
@@ -8366,8 +8417,8 @@ impl GitPanel {
         let sha = entry.sha;
 
         let sha_string = entry.sha.to_string();
-        let sha_shared: SharedString = sha_string.clone().into();
-        let short_sha: SharedString = sha_string[..7.min(sha_string.len())].to_string().into();
+        let sha_shared: SharedString = sha_string.into();
+        let short_sha: SharedString = entry.sha.display_short().into();
         let tag_names = entry.tag_names;
 
         let (subject, author_name, author_email, timestamp): (
@@ -8907,7 +8958,8 @@ impl GitPanel {
     }
 
     fn render_no_changes_ui(&self, cx: &Context<Self>) -> AnyElement {
-        let show_branch_diff = self.changes_count == 0 && !self.is_on_main_branch(cx);
+        let show_branch_diff =
+            self.changes_count == 0 && !self.is_on_main_branch(cx) && !self.is_svn(cx);
 
         v_flex()
             .gap_1()
@@ -8933,6 +8985,18 @@ impl GitPanel {
         active_repository: &Entity<Repository>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if active_repository.read(cx).is_svn() {
+            return v_flex()
+                .px_4()
+                .child(
+                    Label::new(t!(
+                        "Couldn't open this Subversion working copy. wu needs the Subversion command-line client (svn). If you use TortoiseSVN, run its installer again, choose Modify, and turn on \"command line client tools\"."
+                    ))
+                    .color(Color::Muted),
+                )
+                .into_any_element();
+        }
+
         let directory = active_repository.update(cx, |repository, _cx| {
             repository.snapshot().work_directory_abs_path
         });
@@ -9022,6 +9086,14 @@ impl GitPanel {
         } else {
             Empty.into_any_element()
         }
+    }
+
+    /// Subversion working copies have no stash, index, branches to compare, or `.gitignore`,
+    /// so the controls for those are hidden.
+    pub(crate) fn is_svn(&self, cx: &App) -> bool {
+        self.active_repository
+            .as_ref()
+            .is_some_and(|repository| repository.read(cx).is_svn())
     }
 
     fn is_on_main_branch(&self, cx: &Context<Self>) -> bool {
@@ -9455,29 +9527,36 @@ impl GitPanel {
             (stage_title, restore_title)
         };
         let is_bulk = bulk_entries.len() > 1;
+        let is_svn = self.is_svn(cx);
         let context_menu = ContextMenu::build(window, cx, |context_menu, _, _| {
             let is_created = entry.status.is_created();
             context_menu
                 .context(self.focus_handle.clone())
                 .action(stage_title, ToggleStaged.boxed_clone())
                 .action(restore_title, git::RestoreFile::default().boxed_clone())
-                .separator()
-                .action(t!("Unstaged Changes"), ViewUnstagedChanges.boxed_clone())
-                .action(t!("Staged Changes"), ViewStagedChanges.boxed_clone())
+                .when(!is_svn, |context_menu| {
+                    context_menu
+                        .separator()
+                        .action(t!("Unstaged Changes"), ViewUnstagedChanges.boxed_clone())
+                        .action(t!("Staged Changes"), ViewStagedChanges.boxed_clone())
+                })
                 .separator()
                 .action(t!("Copy Path"), CopyPath.boxed_clone())
                 .action(t!("Copy Relative Path"), CopyRelativePath.boxed_clone())
-                .separator()
-                .action_disabled_when(
-                    !is_created || is_bulk,
-                    t!("Add to .gitignore"),
-                    git::AddToGitignore.boxed_clone(),
-                )
-                .action_disabled_when(
-                    !is_created || is_bulk,
-                    t!("Add to .git/info/exclude"),
-                    git::AddToGitInfoExclude.boxed_clone(),
-                )
+                .when(!is_svn, |context_menu| {
+                    context_menu
+                        .separator()
+                        .action_disabled_when(
+                            !is_created || is_bulk,
+                            t!("Add to .gitignore"),
+                            git::AddToGitignore.boxed_clone(),
+                        )
+                        .action_disabled_when(
+                            !is_created || is_bulk,
+                            t!("Add to .git/info/exclude"),
+                            git::AddToGitInfoExclude.boxed_clone(),
+                        )
+                })
                 .separator()
                 .action(t!("Open Diff"), menu::Confirm.boxed_clone())
                 .action(t!("Open File Diff"), menu::SecondaryConfirm.boxed_clone())
@@ -9520,6 +9599,7 @@ impl GitPanel {
             has_new_changes,
             has_untracked_files,
             has_stash_items,
+            self.is_svn(cx),
             GitPanelSettings::get_global(cx).group_by,
             include_copy_paths,
             self.focus_handle.clone(),
@@ -12170,6 +12250,48 @@ mod tests {
             commit_history_from_response(no_entries.clone(), false, None),
             CommitHistory::Loaded(no_entries)
         );
+    }
+
+    #[gpui::test]
+    async fn test_svn_does_not_commit_files_left_out(cx: &mut TestAppContext) {
+        init_test(cx);
+        for (metadata_directory, can_commit_unstaged) in [(".git", true), (".svn", false)] {
+            let fs = FakeFs::new(cx.background_executor.clone());
+            fs.insert_tree(
+                "/root",
+                json!({ metadata_directory: {}, "a.txt": "changed" }),
+            )
+            .await;
+            let metadata_path = Path::new(path!("/root")).join(metadata_directory);
+            fs.set_status_for_repo(
+                &metadata_path,
+                &[("a.txt", StatusCode::Modified.worktree())],
+            );
+            let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+            let window_handle =
+                cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+            let workspace = window_handle
+                .read_with(cx, |mw, _| mw.workspace().clone())
+                .unwrap();
+            let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+            cx.executor().run_until_parked();
+
+            let panel = workspace.update_in(&mut cx, GitPanel::new);
+            cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+            cx.executor().run_until_parked();
+            panel.update_in(&mut cx, |panel, window, cx| {
+                assert!(panel.has_tracked_changes());
+                assert!(!panel.has_staged_changes());
+                panel.commit_editor.update(cx, |editor, cx| {
+                    editor.set_text("message", window, cx);
+                });
+                assert_eq!(
+                    panel.configure_commit_button(cx).0,
+                    can_commit_unstaged,
+                    "{metadata_directory}"
+                );
+            });
+        }
     }
 
     #[gpui::test]
