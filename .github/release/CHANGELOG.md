@@ -12,8 +12,6 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Fix false errors in Unreal game and plugin code that relies on the precompiled header.
 - Load Unreal C++ files several times faster and use less memory on Windows when the helper is installed with its own clangd.
 - Add the module, and the plugin if needed, to an Unreal project along with a missing include.
-- Fix Cmd+Delete not discarding a file diff in the git panel.
-- Reduce redraws in the agent chat.
 - Leave Unreal's generated `.gen.cpp` and `.generated.h` files out of Find All References.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
 - Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
@@ -28,6 +26,34 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Add `wu --save-all` on Windows and Linux to save edited files from the command line.
 - Run and debug Unreal Engine automation tests from the editor.
 - Fix Wu sometimes staying behind other windows when the debugger stops.
+
+## 1.9.0 - 2026-12-31
+
+- Install the CLI in user scope when possible.
+- Search in agent chats from the search panel.
+- Fix Arabic text rendered in reverse on Windows.
+- Show the picker for Codex's async questions.
+- Add a setting to disable extension auto-updates.
+- Fix input method resetting on window switch on X11.
+- Open another folder in the connected container or server.
+
+## 1.8.1 - 2026-12-22
+
+- Fix editor gutter diffs for git-crypt files in trusted worktrees.
+- Show only unstaged changes in the file diff.
+- Fix Attach to Running Container using the Windows Docker in a WSL window.
+- Fix a new default Claude model showing as "Default (recommended)" in the model picker.
+
+## 1.8.0 - 2026-12-11
+
+- Fix Cmd+Delete not discarding a file diff in the git panel.
+- Reduce redraws in the agent chat.
+- Fix SSH connections failing when GitHub rate-limits.
+- Fix extensions not finding programs on Windows when `PATH` is lowercase.
+- Handle apostrophes in Windows install path.
+- Fix saving files on sshfs-win drives.
+- Add a command to copy selected text with its file path.
+- Fix toasts covering the bottom panel.
 
 ## 1.7.0 - 2026-12-06
 
