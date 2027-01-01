@@ -13,6 +13,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
 - Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
 - Highlight Unreal Engine specifiers in `UCLASS`, `UPROPERTY`, `UFUNCTION` and similar macros in C++.
+- Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.
 
 ## 1.7.0 - 2026-12-06
 

@@ -4,6 +4,8 @@
 //! index engine `.cpp` files. The commands are rebuilt from the project's own
 //! compiler flags, each module's include paths in the module graph, and the
 //! `Definitions.<Module>.h` the engine ships for every module.
+//!
+//! A source build does list its engine files. Those are only merged for indexing.
 
 use crate::index_scope::{ModuleExport, TargetExport, normalize_dir, normalize_path};
 use crate::setup::msvc_minor_in;
@@ -29,6 +31,10 @@ const OTHER_PLATFORM_DIRECTORIES: &[&str] = &[
 
 /// UnrealBuildTool's default size for a unity file (`NumIncludedBytesPerUnityCPP`).
 const UNITY_FILE_BYTES: u64 = 384 * 1024;
+
+/// Engine modules whose sources clang only compiles one at a time. Their build
+/// rules do not tell them apart: UnrealBuildTool merges every engine module.
+const UNMERGED_MODULES: &[&str] = &["CQTest"];
 
 pub struct CommandTemplate {
     compiler: String,
@@ -76,12 +82,7 @@ impl CommandTemplate {
                 flags.push(line);
             }
         }
-        // The project's .clangd adds these, but clangd only applies a .clangd
-        // to files under its folder, and the engine lives elsewhere.
-        flags.push("/U_MSVC_TRADITIONAL".to_string());
-        if let Some(minor) = msvc_minor_in(&compiler) {
-            flags.push(format!("-fms-compatibility-version=19.{minor}"));
-        }
+        flags.extend(clangd_flags(&compiler));
         Ok(Self {
             compiler,
             directory: directory.to_string(),
@@ -91,12 +92,25 @@ impl CommandTemplate {
     }
 }
 
-/// `"cl.exe" @"file.rsp"` → (`"cl.exe"`, `file.rsp`).
+/// The project's .clangd adds these, but clangd only applies a .clangd to files
+/// under its folder, and the engine lives elsewhere.
+fn clangd_flags(compiler: &str) -> Vec<String> {
+    let mut flags = vec!["/U_MSVC_TRADITIONAL".to_string()];
+    if let Some(minor) = msvc_minor_in(compiler) {
+        flags.push(format!("-fms-compatibility-version=19.{minor}"));
+    }
+    flags
+}
+
+/// `"cl.exe" @"file.rsp"` → (`"cl.exe"`, `file.rsp`). A source file may follow.
 fn split_command(command: &str) -> Option<(String, PathBuf)> {
-    let at = command.find(" @")?;
-    let compiler = command[..at].trim().to_string();
-    let response_file = unquote(command[at + 2..].trim());
-    Some((compiler, PathBuf::from(response_file)))
+    let (compiler, rest) = command.split_once(" @")?;
+    let rest = rest.trim();
+    let response_file = match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next()?,
+        None => rest,
+    };
+    Some((compiler.trim().to_string(), PathBuf::from(response_file)))
 }
 
 fn unquote(text: &str) -> &str {
@@ -306,12 +320,7 @@ pub fn engine_entries(
         };
         for (index, group) in unity_groups(&sources)?.into_iter().enumerate() {
             let unity_file = response_dir.join(format!("Module.{name}.{}.cpp", index + 1));
-            let includes: String = group
-                .iter()
-                .map(|source| format!("#include \"{}\"\n", forward_slashes(source)))
-                .collect();
-            fs::write(&unity_file, includes)
-                .with_context(|| format!("writing {}", unity_file.display()))?;
+            write_unity_file(&unity_file, &group)?;
             unity_entries.push(entry(&unity_file));
         }
         entries.extend(sources.iter().map(|source| entry(source)));
@@ -322,6 +331,138 @@ pub fn engine_entries(
         unity_entries,
         modules,
     })
+}
+
+fn write_unity_file(path: &Path, sources: &[&PathBuf]) -> Result<()> {
+    let includes: String = sources
+        .iter()
+        .map(|source| format!("#include \"{}\"\n", forward_slashes(source)))
+        .collect();
+    fs::write(path, includes).with_context(|| format!("writing {}", path.display()))
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SourceBuildFlags {
+    compiler: String,
+    directory: String,
+    module: String,
+    lines: Vec<String>,
+}
+
+/// Unity files covering every file under `Engine` in `entries`. Files that cannot
+/// be merged get their own, because clangd is told to skip the originals.
+pub fn merge_source_build_entries(
+    entries: &[Value],
+    engine_root: &Path,
+    output_dir: &Path,
+) -> Result<Vec<Value>> {
+    if output_dir.exists() {
+        fs::remove_dir_all(output_dir)
+            .with_context(|| format!("clearing {}", output_dir.display()))?;
+    }
+    let engine_prefix = normalize_dir(&engine_root.join("Engine").to_string_lossy());
+    let mut sources_by_flags: HashMap<SourceBuildFlags, Vec<PathBuf>> = HashMap::new();
+    for entry in entries {
+        let (Some(file), Some(command), Some(directory)) = (
+            entry.get("file").and_then(Value::as_str),
+            entry.get("command").and_then(Value::as_str),
+            entry.get("directory").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let source = PathBuf::from(file);
+        // UBT also lists generated files that do not exist yet.
+        if !normalize_path(file).starts_with(&engine_prefix) || !source.is_file() {
+            continue;
+        }
+        let flags = source_build_flags(command, directory)
+            .with_context(|| format!("reading the compiler flags of {file}"))?;
+        sources_by_flags.entry(flags).or_default().push(source);
+    }
+    if sources_by_flags.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    fs::create_dir_all(output_dir)?;
+    let mut unity_entries = Vec::new();
+    for (flags, mut sources) in sources_by_flags {
+        // Names must not depend on other modules, or clangd indexes files again
+        // when the project starts using another module.
+        let mut hasher = DefaultHasher::new();
+        flags.hash(&mut hasher);
+        let name = format!("Module.{}.{:016x}", flags.module, hasher.finish());
+        let response_file = output_dir.join(format!("{name}.rsp"));
+        fs::write(&response_file, flags.lines.join("\n"))
+            .with_context(|| format!("writing {}", response_file.display()))?;
+        let response_file = forward_slashes(&response_file);
+
+        sources.sort();
+        sources.dedup();
+        let (merged, separate): (Vec<PathBuf>, Vec<PathBuf>) = sources
+            .into_iter()
+            .partition(|source| can_merge(source, &flags.module));
+        let mut unity_files: Vec<(PathBuf, Vec<&PathBuf>)> = unity_groups(&merged)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, group)| (output_dir.join(format!("{name}.{}.cpp", index + 1)), group))
+            .collect();
+        for source in &separate {
+            let mut hasher = DefaultHasher::new();
+            normalize_path(&source.to_string_lossy()).hash(&mut hasher);
+            let file_name = source.file_name().unwrap_or_default().to_string_lossy();
+            let unity_file = output_dir.join(format!("{:016x}.{file_name}", hasher.finish()));
+            unity_files.push((unity_file, vec![source]));
+        }
+        for (unity_file, group) in unity_files {
+            write_unity_file(&unity_file, &group)?;
+            let file = forward_slashes(&unity_file);
+            unity_entries.push(json!({
+                "file": file,
+                "directory": flags.directory,
+                "command": format!("{} @\"{response_file}\" \"{file}\"", flags.compiler),
+            }));
+        }
+    }
+    unity_entries.sort_by(|a, b| a["file"].as_str().cmp(&b["file"].as_str()));
+    Ok(unity_entries)
+}
+
+/// UnrealHeaderTool's output is merged already, and C files need their own language.
+fn can_merge(source: &Path, module: &str) -> bool {
+    let name = source.to_string_lossy().to_lowercase();
+    name.ends_with(".cpp") && !name.ends_with(".gen.cpp") && !UNMERGED_MODULES.contains(&module)
+}
+
+/// The flags of one entry without its source and outputs, so that files which
+/// can be compiled together compare equal.
+fn source_build_flags(command: &str, directory: &str) -> Result<SourceBuildFlags> {
+    let (compiler, response_file) = split_command(command).context("no response file")?;
+    // UBT writes engine paths relative to the entry's folder.
+    let folder = Path::new(directory);
+    let mut module = None;
+    let mut lines = Vec::new();
+    for line in read_lines(&folder.join(response_file))? {
+        if let Some(shared) = line.strip_prefix('@') {
+            let shared = folder.join(unquote(shared));
+            module = module.or_else(|| module_of_shared_response_file(&shared));
+            lines.push(format!("@\"{}\"", forward_slashes(&shared)));
+        } else if !is_per_file_flag(&line) && !is_unsupported_flag(&line) {
+            lines.push(line);
+        }
+    }
+    lines.extend(clangd_flags(&compiler));
+    Ok(SourceBuildFlags {
+        compiler,
+        directory: directory.to_string(),
+        module: module.unwrap_or_else(|| "Engine".to_string()),
+        lines,
+    })
+}
+
+/// `Core.Shared.rsp`, or a copy named `<hash>.Core.Shared.rsp` → `Core`.
+fn module_of_shared_response_file(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".Shared.rsp")?;
+    name.rsplit('.').next().map(str::to_string)
 }
 
 /// Splits a module's sources, in order, into groups of about `UNITY_FILE_BYTES`.
@@ -612,6 +753,120 @@ mod tests {
             .map(Vec::len)
             .collect();
         assert_eq!(sizes, [2, 1, 1, 1], "an oversized file gets its own group");
+    }
+
+    #[test]
+    fn splits_commands_with_and_without_a_source_file() {
+        let expected = Some(("\"cl.exe\"".to_string(), PathBuf::from("C:/My Game/a.rsp")));
+        assert_eq!(split_command(r#""cl.exe" @"C:/My Game/a.rsp" "#), expected);
+        assert_eq!(
+            split_command(r#""cl.exe" @"C:/My Game/a.rsp" "C:/a.cpp""#),
+            expected
+        );
+        assert_eq!(split_command("\"cl.exe\" @C:/My Game/a.rsp"), expected);
+        assert_eq!(split_command("cl.exe a.cpp"), None);
+    }
+
+    #[test]
+    fn merges_the_engine_files_of_a_source_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_root = dir.path().join("UE");
+        let source = engine_root.join("Engine/Source");
+        let build = engine_root.join("Engine/Intermediate/Build");
+        let compiler = "\"C:/VS/MSVC/14.50.1/bin/cl.exe\"";
+        let entry = |path: PathBuf, module: &str, flag: &str| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            write(
+                &build.join(format!("{module}/{name}.obj.rsp")),
+                &format!(
+                    "\"{}\"\n@\"../Intermediate/Build/{module}/{module}.Shared.rsp\"\n/Fo\"{name}.obj\"\n{flag}\n",
+                    path.display()
+                ),
+            );
+            json!({
+                "file": path.to_string_lossy(),
+                "directory": source.to_string_lossy(),
+                "command": format!("{compiler} @\"../Intermediate/Build/{module}/{name}.obj.rsp\" "),
+            })
+        };
+        let files = [
+            (source.join("Core/B.cpp"), "Core", "/TP"),
+            (source.join("Core/A.cpp"), "Core", "/TP"),
+            (source.join("Core/Other.cpp"), "Core", "/DOTHER"),
+            (source.join("Core/Lib.c"), "Core", "/TP"),
+            (build.join("Core/Module.Core.gen.cpp"), "Core", "/TP"),
+            (source.join("CQTest/One.cpp"), "CQTest", "/TP"),
+            (source.join("CQTest/Two.cpp"), "CQTest", "/TP"),
+            (engine_root.join("Samples/Game/Game.cpp"), "Game", "/TP"),
+        ];
+        let mut entries: Vec<Value> = files
+            .into_iter()
+            .map(|(path, module, flag)| {
+                write(&path, "");
+                entry(path, module, flag)
+            })
+            .collect();
+        entries.push(entry(source.join("Core/Missing.gen.cpp"), "Core", "/TP"));
+
+        let output_dir = dir.path().join("merged");
+        let merged = merge_source_build_entries(&entries, &engine_root, &output_dir).unwrap();
+        let mut groups: Vec<Vec<String>> = merged
+            .iter()
+            .map(|entry| {
+                fs::read_to_string(entry["file"].as_str().unwrap())
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        let path = unquote(line.strip_prefix("#include ").unwrap());
+                        path.rsplit('/').next().unwrap().to_string()
+                    })
+                    .collect()
+            })
+            .collect();
+        groups.sort();
+        assert_eq!(
+            groups,
+            [
+                vec!["A.cpp", "B.cpp"],
+                vec!["Lib.c"],
+                vec!["Module.Core.gen.cpp"],
+                vec!["One.cpp"],
+                vec!["Other.cpp"],
+                vec!["Two.cpp"],
+            ]
+        );
+
+        let core = merged
+            .iter()
+            .find(|entry| {
+                let contents = fs::read_to_string(entry["file"].as_str().unwrap()).unwrap();
+                contents.contains("Core/A.cpp")
+            })
+            .unwrap();
+        assert_eq!(core["directory"], json!(source.to_string_lossy()));
+        let (_, response_file) = split_command(core["command"].as_str().unwrap()).unwrap();
+        let lines = read_lines(&response_file).unwrap();
+        assert!(lines[0].starts_with('@') && Path::new(unquote(&lines[0][1..])).is_absolute());
+        assert_eq!(
+            lines[1..],
+            [
+                "/TP",
+                "/U_MSVC_TRADITIONAL",
+                "-fms-compatibility-version=19.50"
+            ],
+            "neither the source nor the output is left"
+        );
+
+        let without_core = merge_source_build_entries(&entries[5..7], &engine_root, &output_dir);
+        assert!(
+            without_core
+                .unwrap()
+                .iter()
+                .all(|entry| merged.contains(entry)),
+            "a module's files keep their names whatever else is indexed"
+        );
+        let game = merge_source_build_entries(&entries[7..8], &engine_root, &output_dir).unwrap();
+        assert!(game.is_empty() && !output_dir.exists());
     }
 
     #[test]

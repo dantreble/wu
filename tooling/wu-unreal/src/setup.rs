@@ -5,7 +5,9 @@
 
 use crate::clangd_proxy;
 use crate::engine::{Engine, Platform};
-use crate::engine_database::{CommandTemplate, copy_response_files, engine_entries};
+use crate::engine_database::{
+    CommandTemplate, copy_response_files, engine_entries, merge_source_build_entries,
+};
 use crate::engine_index;
 use crate::index_scope::{IndexScope, TargetExport, filter_entries, normalize_dir};
 use crate::project::{Project, Target, TargetKind};
@@ -119,10 +121,20 @@ fn update_compile_database(
         "{}\nengine-unity\nresponse-copies",
         options.index_scope.name()
     );
+    // Merging reads MSVC-style response files, which other platforms do not have.
+    let merge_source_build = engine.is_source_build && options.platform == Platform::Win64;
+    if merge_source_build {
+        scope_marker.push_str("\nsource-build-unity");
+    }
     let previous_scope = fs::read_to_string(&scope_file).unwrap_or_default();
     if full_is_fresh && previous_scope == scope_marker && is_fresh(project, &scoped) {
         // The rule lives outside the project, so it can go missing on its own.
-        if !engine.is_source_build && database_dir.join("engine").exists() {
+        let merged_dir = if engine.is_source_build {
+            "source-build"
+        } else {
+            "engine"
+        };
+        if database_dir.join(merged_dir).exists() {
             skip_background_index(&clangd_user_config()?, &engine.root)?;
         }
         log(options, "compile_commands.json is up to date");
@@ -230,6 +242,37 @@ fn update_compile_database(
             entries.len()
         ),
     );
+    if merge_source_build {
+        let result =
+            merge_source_build_entries(&entries, &engine.root, &database_dir.join("source-build"))
+                .and_then(|unity_entries| {
+                    if !unity_entries.is_empty() {
+                        skip_background_index(&clangd_user_config()?, &engine.root)?;
+                    }
+                    Ok(unity_entries)
+                });
+        match result {
+            Ok(unity_entries) => {
+                log(
+                    options,
+                    &format!(
+                        "Merged the engine files into {} for indexing",
+                        unity_entries.len()
+                    ),
+                );
+                merged = unity_entries;
+            }
+            // Without the rule clangd would index every file twice.
+            Err(error) => {
+                log(
+                    options,
+                    &format!("Indexing engine files one by one, which is slow: {error:#}"),
+                );
+                // Never matches, so the next setup tries again.
+                scope_marker.push_str("\nseparate");
+            }
+        }
+    }
     if engine_index::write_database(&project.dir, entries, merged)? && !uses_own_index(project) {
         log(options, HELD_BACK_MESSAGE);
     }
