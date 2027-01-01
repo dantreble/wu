@@ -18,6 +18,7 @@ mod lsp;
 mod missing_includes;
 mod missing_modules;
 mod modules;
+mod new_class;
 mod project;
 mod property_redirects;
 mod setup;
@@ -116,6 +117,10 @@ enum Commands {
     /// Run clangd on stdio for the open files only, and answer for the rest of
     /// the code from wu's own index. Everything after `--` goes to clangd.
     Clangd(clangd_proxy::ClangdArgs),
+    /// Create a class for Wu's New Unreal Class dialog, which starts this and
+    /// exchanges JSON lines with it.
+    #[command(hide = true)]
+    NewClass(new_class::NewClassArgs),
     /// Run the Unreal specifier language server on stdio (started by the Wu extension).
     Lsp,
 }
@@ -248,6 +253,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Unregister => unregister(),
         Commands::Index(args) => index_command::run(args),
         Commands::Clangd(args) => clangd_proxy::run(args),
+        Commands::NewClass(args) => new_class::run(args),
         Commands::Lsp => lsp::serve(),
     }
 }

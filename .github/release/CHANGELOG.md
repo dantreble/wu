@@ -4,6 +4,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 ## Unreleased
 
+- Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine.
 - Index new Unreal projects and their engine in about a minute, without compiling every file.
 - Add the module, and the plugin if needed, to an Unreal project along with a missing include.
 - Fix Cmd+Delete not discarding a file diff in the git panel.

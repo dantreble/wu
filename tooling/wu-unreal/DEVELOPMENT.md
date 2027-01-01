@@ -13,6 +13,7 @@ covers using it.
 | Blueprint usages: search and cache, C++ symbols, results | `blueprint_files.rs`, `cpp_symbols.rs`, `blueprint_results.rs` in `tooling/wu-unreal/src` |
 | Redirects for renamed properties | `property_redirects.rs` in `tooling/wu-unreal/src`, offered by `offer_property_redirect` in `crates/editor/src/lsp_ext.rs` |
 | Opening a usage from Wu's results | `open_blueprint_usage` in `crates/editor/src/lsp_ext.rs`, then `WuBlueprintOpener.cpp` in the plugin |
+| New Unreal Class dialog; its files and class list come from the helper's `new-class` command | `crates/unreal_ui`, `tooling/wu-unreal/src/new_class.rs` |
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
 | Extension | `extensions/unreal` |
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |

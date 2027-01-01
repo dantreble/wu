@@ -519,6 +519,24 @@ pub mod settings_profile_selector {
     pub struct Toggle;
 }
 
+pub mod unreal {
+    use std::path::PathBuf;
+
+    use gpui::Action;
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+
+    /// Creates an Unreal Engine class from a parent class.
+    #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+    #[action(namespace = unreal)]
+    #[serde(deny_unknown_fields)]
+    pub struct NewClass {
+        /// The folder to create it in. By default, the active file's folder.
+        #[serde(default)]
+        pub folder: Option<PathBuf>,
+    }
+}
+
 /// Opens the recent projects interface.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = projects)]

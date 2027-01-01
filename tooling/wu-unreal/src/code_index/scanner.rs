@@ -57,6 +57,11 @@ pub const DEFINITION: u8 = 1;
 /// A specialization such as `struct TIsPODType<FName>`; lookups prefer the template.
 pub const SPECIALIZATION: u8 = 2;
 pub const VIRTUAL: u8 = 4;
+/// Declared with `UCLASS(…)`.
+pub const UNREAL_CLASS: u8 = 8;
+/// Other modules can link to the class: `MinimalAPI`, or a macro like `ENGINE_API`.
+pub const EXPORTED: u8 = 16;
+pub const FINAL: u8 = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
@@ -153,6 +158,9 @@ pub fn column_at(source: &[u8], offset: usize) -> u32 {
         String::from_utf8_lossy(line).encode_utf16().count() as u32
     }
 }
+
+/// A macro's name, and the first and last token of each argument.
+type MacroCall = (Token, Vec<(Token, Token)>);
 
 /// Splits C++ into tokens, leaving out comments. Preprocessor lines are left in
 /// as their tokens, starting with `#`.
@@ -819,8 +827,9 @@ impl<'a> Scanner<'a> {
 
     fn open_brace(&mut self, brace: Token) {
         let statement = std::mem::take(&mut self.statement);
-        for (name, arguments) in self.decorating_macros(&statement) {
-            self.declare_from_macro(name, &arguments);
+        let macros = self.decorating_macros(&statement);
+        for (name, arguments) in &macros {
+            self.declare_from_macro(*name, arguments);
         }
         let (rest, template) = self.strip_decorations(&statement);
         let first = rest.first().map_or("", |token| self.text(*token));
@@ -843,7 +852,8 @@ impl<'a> Scanner<'a> {
             return;
         }
         if let Some(head) = self.type_head(rest) {
-            self.open_type(head, &template);
+            let flags = self.unreal_class_flags(rest, &macros);
+            self.open_type(head, &template, flags);
             return;
         }
         if let Some(function) = self.function(rest) {
@@ -868,11 +878,35 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn open_type(&mut self, head: TypeHead, template: &str) {
+    fn unreal_class_flags(&self, head: &[Token], macros: &[MacroCall]) -> u8 {
+        let Some((_, specifiers)) = macros.iter().find(|(name, _)| self.text(*name) == "UCLASS")
+        else {
+            return 0;
+        };
+        let mut flags = UNREAL_CLASS;
+        // UnrealHeaderTool reads specifiers in any casing.
+        if specifiers
+            .iter()
+            .any(|(first, _)| self.text(*first).eq_ignore_ascii_case("MinimalAPI"))
+        {
+            flags |= EXPORTED;
+        }
+        for token in head.iter().take_while(|token| !token.is(b':')) {
+            match self.text(*token) {
+                "final" => flags |= FINAL,
+                text if text.ends_with("_API") => flags |= EXPORTED,
+                _ => {}
+            }
+        }
+        flags
+    }
+
+    fn open_type(&mut self, head: TypeHead, template: &str, flags: u8) {
         let is_enum = head.kind == SymbolKind::Enum;
         if let Some(name) = head.name {
             let mut symbol = self.symbol(name, head.kind);
-            symbol.flags = DEFINITION
+            symbol.flags = flags
+                | DEFINITION
                 | if head.is_specialization {
                     SPECIALIZATION
                 } else {
@@ -1579,7 +1613,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// The macro calls in front of a declaration, or standing alone.
-    fn decorating_macros(&self, statement: &[Token]) -> Vec<(Token, Vec<(Token, Token)>)> {
+    fn decorating_macros(&self, statement: &[Token]) -> Vec<MacroCall> {
         let mut macros = Vec::new();
         let mut index = 0;
         while let (Some(name), Some(open)) = (statement.get(index), statement.get(index + 1)) {

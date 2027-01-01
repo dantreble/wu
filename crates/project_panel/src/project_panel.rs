@@ -1210,6 +1210,16 @@ impl ProjectPanel {
                 (has_git_repo, has_history)
             };
 
+            let new_unreal_class = (project.is_local() && is_unreal_project(worktree)).then(|| {
+                let folder = if is_dir {
+                    Some(&*entry.path)
+                } else {
+                    entry.path.parent()
+                };
+                wu_actions::unreal::NewClass {
+                    folder: folder.map(|folder| worktree.absolutize(folder)),
+                }
+            });
             let has_pasteable_content = self.has_pasteable_content(cx);
             let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
                 menu.context(self.focus_handle.clone()).map(|menu| {
@@ -1226,6 +1236,9 @@ impl ProjectPanel {
                     } else {
                         menu.action(t!("New File"), Box::new(NewFile))
                             .action(t!("New Folder"), Box::new(NewDirectory))
+                            .when_some(new_unreal_class, |menu, action| {
+                                menu.action(t!("New Unreal Class…"), Box::new(action))
+                            })
                             .separator()
                             .when(is_local, |menu| {
                                 menu.action(
@@ -8752,6 +8765,12 @@ fn cmp_worktree_entries(
     let a = (&*a.path, a.is_file());
     let b = (&*b.path, b.is_file());
     util::paths::compare_rel_paths_by(a, b, (*mode).into(), (*order).into())
+}
+
+fn is_unreal_project(worktree: &Worktree) -> bool {
+    worktree
+        .child_entries(RelPath::empty())
+        .any(|entry| entry.is_file() && entry.path.extension() == Some("uproject"))
 }
 
 pub fn sort_worktree_entries(
