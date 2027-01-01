@@ -400,6 +400,7 @@ impl CommitModal {
             });
 
         let focus_handle = self.focus_handle(cx);
+        let is_svn = self.git_panel.read(cx).is_svn(cx);
 
         let close_kb_hint = ui::KeyBinding::for_action(&menu::Cancel, cx).map(|close_kb| {
             KeybindingHint::new(close_kb, cx.theme().colors().editor_background)
@@ -455,20 +456,28 @@ impl CommitModal {
                                         Tooltip::with_meta_in(
                                             tooltip.clone(),
                                             Some(&git::Commit),
-                                            format!(
-                                                "git commit{}{}{}",
-                                                if commit_options.amend { " --amend" } else { "" },
-                                                if commit_options.signoff {
-                                                    " --signoff"
-                                                } else {
-                                                    ""
-                                                },
-                                                if commit_options.no_verify {
-                                                    " --no-verify"
-                                                } else {
-                                                    ""
-                                                }
-                                            ),
+                                            if is_svn {
+                                                "svn commit".to_string()
+                                            } else {
+                                                format!(
+                                                    "git commit{}{}{}",
+                                                    if commit_options.amend {
+                                                        " --amend"
+                                                    } else {
+                                                        ""
+                                                    },
+                                                    if commit_options.signoff {
+                                                        " --signoff"
+                                                    } else {
+                                                        ""
+                                                    },
+                                                    if commit_options.no_verify {
+                                                        " --no-verify"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                )
+                                            },
                                             &focus_handle.clone(),
                                             cx,
                                         )
@@ -477,11 +486,15 @@ impl CommitModal {
                                     }
                                 }
                             }),
-                        self.render_git_commit_menu(
-                            format!("split-button-right-{}", commit_label),
-                            Some(focus_handle),
-                        )
-                        .into_any_element(),
+                        if is_svn {
+                            gpui::Empty.into_any_element()
+                        } else {
+                            self.render_git_commit_menu(
+                                format!("split-button-right-{}", commit_label),
+                                Some(focus_handle),
+                            )
+                            .into_any_element()
+                        },
                     )),
             )
     }
