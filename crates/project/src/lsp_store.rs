@@ -357,6 +357,13 @@ pub struct LocalLspStore {
     _background_diagnostics_worker: Shared<Task<()>>,
 }
 
+fn worktree_root(worktree: &Entity<Worktree>, cx: &App) -> ProjectPath {
+    ProjectPath {
+        worktree_id: worktree.read(cx).id(),
+        path: RelPath::empty_arc(),
+    }
+}
+
 /// Whether two absolute folder paths name the same folder, ignoring `.`/`..`
 /// components, trailing separators and, on Windows, case and separator style.
 fn same_folder(left: &Path, right: &Path) -> bool {
@@ -3327,6 +3334,75 @@ impl LocalLspStore {
             })
     }
 
+    /// The folders and languages that `start_language_servers_on_open` names.
+    fn languages_to_start_on_open(&self, cx: &App) -> Vec<(Entity<Worktree>, LanguageName)> {
+        self.worktree_store
+            .read(cx)
+            .visible_worktrees(cx)
+            .filter(|worktree| worktree.read(cx).is_local())
+            .flat_map(|worktree| {
+                let location = SettingsLocation {
+                    worktree_id: worktree.read(cx).id(),
+                    path: RelPath::empty(),
+                };
+                ProjectSettings::get(Some(location), cx)
+                    .start_language_servers_on_open
+                    .iter()
+                    .map(|language| (worktree.clone(), LanguageName::new(language)))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(worktree, _)| self.language_server_host(worktree, cx).is_none())
+            .collect()
+    }
+
+    fn start_language_servers_on_open(&mut self, cx: &mut App) {
+        for (worktree, language_name) in self.languages_to_start_on_open(cx) {
+            let delegate: Arc<dyn ManifestDelegate> =
+                Arc::new(ManifestQueryDelegate::new(worktree.read(cx).snapshot()));
+            // The folder itself is the root, so there is no manifest to look for.
+            let nodes = self
+                .lsp_tree
+                .walk(
+                    worktree_root(&worktree, cx),
+                    language_name.clone(),
+                    None,
+                    &delegate,
+                    cx,
+                )
+                .collect::<Vec<_>>();
+            self.start_language_servers_at_root(&worktree, &language_name, nodes, cx);
+        }
+    }
+
+    fn start_language_servers_at_root(
+        &mut self,
+        worktree: &Entity<Worktree>,
+        language_name: &LanguageName,
+        nodes: Vec<LanguageServerTreeNode>,
+        cx: &mut App,
+    ) {
+        for node in nodes {
+            node.server_id_or_init(|disposition| {
+                let delegate = LocalLspAdapterDelegate::from_local_lsp(self, worktree, cx);
+                let server_id = self.get_or_insert_language_server(
+                    worktree,
+                    delegate,
+                    disposition,
+                    language_name,
+                    LanguageServerStartMode::Automatic,
+                    cx,
+                )?;
+                if let Some(state) = self.language_servers.get(&server_id)
+                    && let Some(folder) =
+                        workspace_folder_uri(worktree.read(cx), &disposition.path.path)
+                {
+                    state.add_workspace_folder(folder);
+                }
+                Some(server_id)
+            });
+        }
+    }
+
     /// Registers `guest`'s files with the language servers at `host`'s root,
     /// starting them in `host`'s context if they are not running yet.
     fn walk_host_servers(
@@ -5569,6 +5645,11 @@ impl LspStore {
                             }
                         }
 
+                        // Extensions can add language servers after the folder opened.
+                        if let Some(local) = this.as_local_mut() {
+                            local.start_language_servers_on_open(cx);
+                        }
+
                         for buffer in buffers_with_unknown_injections {
                             buffer.update(cx, |buffer, cx| buffer.reparse(cx, false));
                         }
@@ -6313,6 +6394,19 @@ impl LspStore {
                 } else {
                     continue;
                 }
+            }
+            for (worktree, language_name) in local.languages_to_start_on_open(cx) {
+                let delegate = Arc::new(ManifestQueryDelegate::new(worktree.read(cx).snapshot()));
+                let nodes = rebase
+                    .walk(
+                        worktree_root(&worktree, cx),
+                        language_name.clone(),
+                        None,
+                        delegate,
+                        cx,
+                    )
+                    .collect::<Vec<_>>();
+                local.start_language_servers_at_root(&worktree, &language_name, nodes, cx);
             }
             rebase.finish()
         };
@@ -12744,6 +12838,7 @@ impl LspStore {
                             );
                         }
                     }
+                    local.start_language_servers_on_open(cx);
                 })
                 .ok();
         });

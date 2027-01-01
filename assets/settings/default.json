@@ -2343,6 +2343,10 @@
   // engine that this project's build configuration describes. Paths are
   // absolute or relative to this folder.
   "language_servers_for_folders": [],
+  // Languages whose language servers start when this folder opens, rather than
+  // with the first file in that language. Project-wide features such as symbol
+  // search then work right away. For example: ["C++"]
+  "start_language_servers_on_open": [],
   // LSP Specific settings.
   "lsp": {
     // Specify the LSP name as a key here.

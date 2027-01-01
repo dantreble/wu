@@ -1363,3 +1363,72 @@ fn worktree_entries(project: &Entity<Project>, cx: &TestAppContext) -> Vec<Strin
             .collect()
     })
 }
+
+#[gpui::test]
+async fn test_starting_language_servers_when_a_folder_opens(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let settings = |tab_size: u32| {
+        json!({ "start_language_servers_on_open": ["Rust"], "tab_size": tab_size }).to_string()
+    };
+    fs.insert_tree(
+        path!("/the-project"),
+        json!({
+            ".wu": { "settings.json": settings(2) },
+            "src": { "main.rs": "fn main() {}" },
+        }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/the-project").as_ref()], cx).await;
+    cx.run_until_parked();
+
+    // Registered after the folder opened, as an extension's server is.
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    language_registry.add(rust_lang());
+    fake_servers.next().await.unwrap();
+
+    fs.save(
+        path!("/the-project/.wu/settings.json").as_ref(),
+        &settings(3).as_str().into(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+    let _buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-project/src/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        fake_servers.next().now_or_never().is_none(),
+        "changed settings and the first file must use the running server"
+    );
+    project.read_with(cx, |project, cx| {
+        assert_eq!(
+            project
+                .lsp_store()
+                .read(cx)
+                .language_server_statuses()
+                .count(),
+            1
+        );
+    });
+
+    project.update(cx, |project, cx| {
+        project.lsp_store().update(cx, |lsp_store, cx| {
+            lsp_store.stop_all_language_servers(cx);
+        })
+    });
+    cx.run_until_parked();
+    language_registry.add(rust_lang());
+    cx.run_until_parked();
+    assert!(
+        fake_servers.next().now_or_never().is_none(),
+        "servers the user stopped must stay stopped"
+    );
+}
