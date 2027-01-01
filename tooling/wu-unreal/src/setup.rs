@@ -1418,6 +1418,17 @@ mod tests {
         assert_eq!(scenario["build"], debug[0]["build"]);
         assert_eq!(scenario["preRunCommands"], debug[0]["preRunCommands"]);
         assert_eq!(scenario["args"][1], filter);
+        let debug_game_test = tasks
+            .iter()
+            .filter(|task| task["tags"] == json!(["unreal-automation-test"]))
+            .nth(1)
+            .unwrap();
+        let command = debug_game_test["command"].as_str().unwrap();
+        assert!(
+            command.contains("UnrealEditor-Win64-DebugGame-Cmd.exe' "),
+            "{command}"
+        );
+        assert!(!command.contains("'-debug'"), "{command}");
 
         let elsewhere = debug_scenarios(&project, &engine, Platform::Linux);
         assert!(elsewhere[0].get("preRunCommands").is_none());

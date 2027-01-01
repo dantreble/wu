@@ -311,9 +311,7 @@ fn write_message(message: &Value) -> Result<()> {
 }
 
 pub fn write_body(writer: &mut impl Write, body: &[u8]) -> Result<()> {
-    write!(writer, "Content-Length: {}
-
-", body.len())?;
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
     writer.write_all(body)?;
     writer.flush()?;
     Ok(())
@@ -629,6 +627,9 @@ mod tests {
     fn speaks_lsp_framing() {
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
         let input = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        let mut written = Vec::new();
+        write_body(&mut written, body.as_bytes()).unwrap();
+        assert_eq!(written, input.as_bytes());
         let mut reader = BufReader::new(input.as_bytes());
         let message = read_message(&mut reader).unwrap().unwrap();
         assert_eq!(message["method"], "initialize");
