@@ -98,6 +98,11 @@ Windows), after anything you already have there. Nothing is written to the
 engine. The rule applies to every project you open with clangd on that engine;
 delete it to undo.
 
+A normal Unreal build includes a precompiled header in every file, and
+UnrealBuildTool leaves it out of the compile database. On Windows setup adds the same
+header back for your modules and plugins, so clangd does not report types that your
+code gets from it as missing. The project does not need to be built first.
+
 The engine is outside your project folder, where clangd would ignore the
 project's compile database, so `.wu/settings.json` starts clangd with
 `--compile-commands-dir=.`. If you set that option yourself, setup keeps yours.

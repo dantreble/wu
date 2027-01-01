@@ -683,6 +683,216 @@ fn shared_pch_for(definitions: &Path, engine_root: &Path, platform: &str) -> Opt
     header.is_file().then_some(header)
 }
 
+/// Adds the precompiled header each project and plugin module builds with.
+/// UnrealBuildTool leaves it out of the database, but a normal build includes it
+/// in every file, and code that relies on it would show errors that are not real.
+///
+/// The header's source is used, not the wrapper a build generates, so projects
+/// that were never built work too. The entries must point at copies of their
+/// response files, because these are changed.
+pub fn add_precompiled_headers(
+    entries: &[Value],
+    export: &TargetExport,
+    engine_root: &Path,
+    platform: &str,
+    output_dir: &Path,
+) -> Result<usize> {
+    if output_dir.exists() {
+        fs::remove_dir_all(output_dir)
+            .with_context(|| format!("clearing {}", output_dir.display()))?;
+    }
+    fs::create_dir_all(output_dir)?;
+    let engine_prefix = normalize_dir(&engine_root.join("Engine").to_string_lossy());
+    let module_directories: HashMap<String, &str> = export
+        .modules()
+        .iter()
+        .filter(|(_, module)| !module.directory.is_empty())
+        .map(|(name, module)| (normalize_dir(&module.directory), name.as_str()))
+        .collect();
+    let shared_headers = SharedHeaders::new(export);
+    let mut lines_by_module: HashMap<String, Vec<String>> = HashMap::new();
+    let mut changed = HashSet::new();
+    for entry in entries {
+        let (Some(file), Some(command)) = (
+            entry.get("file").and_then(Value::as_str),
+            entry.get("command").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let file = normalize_path(file);
+        if file.starts_with(&engine_prefix) || !file.ends_with(".cpp") {
+            continue;
+        }
+        let Some((_, response_file)) = split_command(command) else {
+            continue;
+        };
+        if !response_file.is_file() || changed.contains(&response_file) {
+            continue;
+        }
+        let mut response = read_lines(&response_file)?;
+        // Generated files are not under their module's folder.
+        let Some(name) = module_of_file(&file, &module_directories).or_else(|| {
+            response
+                .iter()
+                .filter_map(|line| line.strip_prefix('@'))
+                .find_map(|shared| module_of_shared_response_file(Path::new(unquote(shared))))
+        }) else {
+            continue;
+        };
+        if !lines_by_module.contains_key(&name) {
+            let lines =
+                precompiled_header_lines(export, &name, &shared_headers, platform, output_dir)?;
+            lines_by_module.insert(name.clone(), lines);
+        }
+        let Some(lines) = lines_by_module.get(&name).filter(|lines| !lines.is_empty()) else {
+            continue;
+        };
+        // After the module's Definitions.h, which the header needs.
+        response.extend(lines.iter().cloned());
+        fs::write(&response_file, response.join("\n"))
+            .with_context(|| format!("writing {}", response_file.display()))?;
+        changed.insert(response_file);
+    }
+    Ok(changed.len())
+}
+
+fn module_of_file(file: &str, module_directories: &HashMap<String, &str>) -> Option<String> {
+    let mut end = file.len();
+    while let Some(slash) = file[..end].rfind('/') {
+        if let Some(name) = module_directories.get(&file[..=slash]) {
+            return Some(name.to_string());
+        }
+        end = slash;
+    }
+    None
+}
+
+/// The choice UnrealBuildTool makes in `SetupPrecompiledHeaders`.
+fn precompiled_header_lines(
+    export: &TargetExport,
+    name: &str,
+    shared_headers: &SharedHeaders,
+    platform: &str,
+    output_dir: &Path,
+) -> Result<Vec<String>> {
+    let Some(module) = export.modules().get(name) else {
+        return Ok(Vec::new());
+    };
+    let (allows_private, allows_shared) = match module.pch_usage.as_str() {
+        "UseExplicitOrSharedPCHs" => (true, true),
+        "NoSharedPCHs" => (true, false),
+        "UseSharedPCHs" => (false, true),
+        _ => (false, false),
+    };
+    if allows_private
+        && let Some(header) = &module.private_pch
+        && header.is_file()
+    {
+        return Ok(vec![format!("/FI\"{}\"", forward_slashes(header))]);
+    }
+    if !allows_shared {
+        return Ok(Vec::new());
+    }
+    let Some((owner, header)) = shared_headers.choose(export, name) else {
+        return Ok(Vec::new());
+    };
+    let Some(owner_module) = export.modules().get(owner) else {
+        return Ok(Vec::new());
+    };
+    // The header is normally compiled with its owner's include paths, and a
+    // module that borrows it may not have all of them.
+    let includes = output_dir.join(format!("{owner}.Includes.rsp"));
+    if !includes.exists() {
+        let lines: Vec<String> = module_include_directories(export, owner, owner_module, platform)
+            .iter()
+            .map(|include| format!("/I \"{}\"", forward_slashes(include)))
+            .collect();
+        fs::write(&includes, lines.join("\n"))
+            .with_context(|| format!("writing {}", includes.display()))?;
+    }
+    Ok(vec![
+        format!("@\"{}\"", forward_slashes(&includes)),
+        format!("/FI\"{}\"", forward_slashes(header)),
+    ])
+}
+
+/// The modules that offer a shared precompiled header, in the order
+/// UnrealBuildTool tries them: those that build on the most others first.
+struct SharedHeaders<'a> {
+    candidates: Vec<SharedHeader<'a>>,
+}
+
+struct SharedHeader<'a> {
+    owner: &'a str,
+    header: &'a Path,
+    dependencies: HashSet<&'a str>,
+}
+
+impl<'a> SharedHeaders<'a> {
+    fn new(export: &'a TargetExport) -> Self {
+        let mut candidates: Vec<SharedHeader> = export
+            .modules()
+            .iter()
+            .filter_map(|(name, module)| {
+                let header = module.shared_pch.as_deref().filter(|path| path.is_file())?;
+                Some(SharedHeader {
+                    owner: name,
+                    header,
+                    dependencies: precompiled_header_dependencies(export, name),
+                })
+            })
+            .collect();
+        let owners: HashSet<&str> = candidates.iter().map(|shared| shared.owner).collect();
+        candidates.sort_by_key(|shared| {
+            let priority = shared.dependencies.intersection(&owners).count();
+            (std::cmp::Reverse(priority), shared.owner)
+        });
+        Self { candidates }
+    }
+
+    fn choose(&self, export: &TargetExport, module: &str) -> Option<(&'a str, &'a Path)> {
+        let dependencies = precompiled_header_dependencies(export, module);
+        self.candidates
+            .iter()
+            .find(|shared| {
+                dependencies.contains(shared.owner) && !shared.dependencies.contains(module)
+            })
+            .map(|shared| (shared.owner, shared.header))
+    }
+}
+
+/// Every module `name` can include from, as `GetAllDependencyModulesForPCH`
+/// finds them: its private dependencies count, but not those of others.
+fn precompiled_header_dependencies<'a>(export: &'a TargetExport, name: &str) -> HashSet<&'a str> {
+    let mut found = HashSet::new();
+    let Some((name, module)) = export.modules().get_key_value(name) else {
+        return found;
+    };
+    let mut queue = VecDeque::from([(name.as_str(), module, true)]);
+    while let Some((name, module, include_private)) = queue.pop_front() {
+        let private = include_private
+            .then_some(&module.private_dependency_modules)
+            .into_iter()
+            .flatten();
+        for dependency in module
+            .public_dependency_modules
+            .iter()
+            .chain(&module.public_include_path_modules)
+            .chain(private)
+        {
+            if dependency == name || module.circularly_referenced_modules.contains(dependency) {
+                continue;
+            }
+            if let Some((dependency, module)) = export.modules().get_key_value(dependency)
+                && found.insert(dependency.as_str())
+            {
+                queue.push_back((dependency, module, false));
+            }
+        }
+    }
+    found
+}
+
 fn forward_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -995,5 +1205,104 @@ mod tests {
             response.contains("Development/Core\""),
             "the owner's folder is searched: {response}"
         );
+    }
+
+    #[test]
+    fn adds_the_precompiled_header_a_normal_build_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let engine = root.join("UE");
+        let source = engine.join("Engine/Source/Runtime");
+        for name in ["Core", "Engine", "UnrealEd"] {
+            write(
+                &source.join(name).join(format!("Public/{name}SharedPCH.h")),
+                "",
+            );
+        }
+        let plugin = root.join("Game/Plugins/Pack/Source");
+        write(&plugin.join("Pack/Private/PackPrivatePCH.h"), "");
+        let shared = |name: &str, dependencies: Value| {
+            json!({
+                "Directory": source.join(name),
+                "PublicIncludePaths": [source.join(name).join("Public")],
+                "PublicDependencyModules": dependencies,
+                "CircularlyReferencedModules": if name == "Engine" { json!(["UnrealEd"]) } else { json!([]) },
+                "SharedPCH": source.join(name).join(format!("Public/{name}SharedPCH.h")),
+            })
+        };
+        let game = root.join("Game/Source");
+        let export: TargetExport = serde_json::from_value(json!({ "Modules": {
+            "Core": shared("Core", json!([])),
+            "Engine": shared("Engine", json!(["Core", "UnrealEd"])),
+            "UnrealEd": shared("UnrealEd", json!(["Engine", "Core"])),
+            "Tools": {
+                "Directory": source.join("Tools"),
+                "PublicDependencyModules": ["UnrealEd"],
+            },
+            // Reaches UnrealEd through another module, as most game code does.
+            "Game": {
+                "Directory": game.join("Game"),
+                "PCHUsage": "UseExplicitOrSharedPCHs",
+                "PrivateDependencyModules": ["Engine", "Tools"],
+            },
+            // Engine's own circular reference must not lead to UnrealEd.
+            "Runtime": {
+                "Directory": game.join("Runtime"),
+                "PCHUsage": "UseSharedPCHs",
+                "PublicDependencyModules": ["Engine"],
+            },
+            "Plain": {
+                "Directory": game.join("Plain"),
+                "PCHUsage": "NoPCHs",
+                "PublicDependencyModules": ["Engine"],
+            },
+            "Pack": {
+                "Directory": plugin.join("Pack"),
+                "PCHUsage": "UseExplicitOrSharedPCHs",
+                "PrivatePCH": plugin.join("Pack/Private/PackPrivatePCH.h"),
+                "PublicDependencyModules": ["Engine"],
+            },
+        }}))
+        .unwrap();
+
+        let responses = root.join("responses");
+        let definitions = "/FI\"Definitions.h\"";
+        let forced_includes = |name: &str, file: PathBuf| {
+            let response_file = responses.join(format!("{name}.cpp.obj.rsp"));
+            write(
+                &response_file,
+                &format!("@\"x/0123.{name}.Shared.rsp\"\n{definitions}"),
+            );
+            let entries = [json!({
+                "file": file,
+                "command": format!("\"cl.exe\" @\"{}\"", response_file.display()),
+            })];
+            let output = root.join("pch");
+            add_precompiled_headers(&entries, &export, &engine, "Win64", &output).unwrap();
+            let lines = read_lines(&response_file).unwrap();
+            assert_eq!(lines[1], definitions);
+            lines[2..]
+                .iter()
+                .map(|line| line.rsplit('/').next().unwrap().replace('"', ""))
+                .collect::<Vec<_>>()
+        };
+        let unreal_ed = ["UnrealEd.Includes.rsp", "UnrealEdSharedPCH.h"];
+        assert_eq!(forced_includes("Game", game.join("Game/A.cpp")), unreal_ed);
+        let includes = fs::read_to_string(root.join("pch/UnrealEd.Includes.rsp")).unwrap();
+        assert!(includes.contains("/UnrealEd/Public\""), "{includes}");
+        assert!(includes.contains("/Engine/Public\""), "{includes}");
+        let generated = root.join("Game/Intermediate/Inc/Game/UHT/A.gen.cpp");
+        assert_eq!(forced_includes("Game", generated), unreal_ed);
+        assert_eq!(
+            forced_includes("Runtime", game.join("Runtime/A.cpp")),
+            ["Engine.Includes.rsp", "EngineSharedPCH.h"]
+        );
+        assert_eq!(
+            forced_includes("Pack", plugin.join("Pack/A.cpp")),
+            ["PackPrivatePCH.h"]
+        );
+        let none: [&str; 0] = [];
+        assert_eq!(forced_includes("Plain", game.join("Plain/A.cpp")), none);
+        assert_eq!(forced_includes("Tools", source.join("Tools/A.cpp")), none);
     }
 }
