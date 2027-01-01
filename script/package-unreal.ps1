@@ -9,8 +9,7 @@ param(
     [Parameter(Mandatory)][string]$ExtensionWasm,
     [Parameter(Mandatory)][string]$OutputDir,
     # The `bin`, `lib` and license of our own clangd, see tooling/clangd/README.md.
-    # Without it Wu downloads the official one, which loads files more slowly.
-    [string]$ClangdDir
+    [Parameter(Mandatory)][string]$ClangdDir
 )
 $ErrorActionPreference = "Stop"
 
@@ -29,9 +28,7 @@ Copy-Item "$TargetDir\release\conpty.dll" $package
 Copy-Item "$TargetDir\release\OpenConsole.exe" "$package\x64"
 Copy-Item "$TargetDir\release\cli.exe" "$package\bin\wu.exe"
 Copy-Item "$HelperTargetDir\release\wu-unreal.exe" "$package\bin"
-if ($ClangdDir) {
-    Copy-Item $ClangdDir "$package\bin\clangd" -Recurse
-}
+Copy-Item $ClangdDir "$package\bin\clangd" -Recurse
 
 $extension = "$workspace\extensions\unreal"
 Copy-Item "$extension\extension.toml", "$extension\README.md" "$package\extension"
