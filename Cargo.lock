@@ -4932,6 +4932,7 @@ dependencies = [
  "tree-sitter-go",
  "tree-sitter-gomod",
  "tree-sitter-gowork",
+ "tree-sitter-hlsl",
  "tree-sitter-ini",
  "tree-sitter-jsdoc",
  "tree-sitter-json",
@@ -6311,6 +6312,7 @@ dependencies = [
  "tree-sitter-css",
  "tree-sitter-gitcommit",
  "tree-sitter-go",
+ "tree-sitter-hlsl",
  "tree-sitter-ini",
  "tree-sitter-python",
  "tree-sitter-rust",
@@ -13002,6 +13004,15 @@ dependencies = [
 name = "tree-sitter-heex"
 version = "0.0.1"
 source = "git+https://github.com/zed-industries/tree-sitter-heex?rev=1dd45142fbb05562e35b2040c6129c9bca346592#1dd45142fbb05562e35b2040c6129c9bca346592"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-hlsl"
+version = "0.2.0"
+source = "git+https://github.com/tree-sitter-grammars/tree-sitter-hlsl?rev=5df514dff95c2af6ddafb75b7daafc524b4f4adc#5df514dff95c2af6ddafb75b7daafc524b4f4adc"
 dependencies = [
  "cc",
  "tree-sitter-language",

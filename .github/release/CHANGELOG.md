@@ -16,6 +16,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Leave Unreal's generated `.gen.cpp` and `.generated.h` files out of Find All References.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
 - Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
+- Highlight Unreal Engine shader files (`.usf` and `.ush`) and other HLSL files.
 - Highlight `.ini` files, including the syntax of Unreal Engine's config files.
 - Highlight Unreal Engine specifiers in `UCLASS`, `UPROPERTY`, `UFUNCTION` and similar macros in C++.
 - Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.
