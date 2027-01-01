@@ -20,6 +20,7 @@ use worktree::WorktreeModelHandle as _;
 #[track_caller]
 fn run(directory: &Path, program: &str, args: &[&str]) -> String {
     let output = std::process::Command::new(program)
+        .envs(cfg!(target_os = "linux").then_some(("LC_ALL", "C.UTF-8")))
         .current_dir(directory)
         .args(args)
         .output()
@@ -136,7 +137,12 @@ async fn open_project(
     path: &Path,
     cx: &mut TestAppContext,
 ) -> (Entity<Project>, Entity<Repository>) {
-    let project = Project::test(RealFs::new(None, cx.executor()), [path], cx).await;
+    let project = Project::test(
+        std::sync::Arc::new(RealFs::new(None, cx.executor())),
+        [path],
+        cx,
+    )
+    .await;
     let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
     tree.flush_fs_events(cx).await;
     project

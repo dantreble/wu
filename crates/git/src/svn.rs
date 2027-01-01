@@ -16,14 +16,14 @@ use crate::repository::{
     AskPassDelegate, Branch, BranchesScanResult, CommitData, CommitDataReader, CommitDetails,
     CommitDiff, CommitFile, CommitOptions, CommitSummary, CreateWorktreeTarget, DiffStatType,
     DiffType, FetchOptions, FileHistoryChangedFileSets, GitCommitTemplate, GitRepository,
-    GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-    REMOTE_CANCELLED_BY_USER, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-    Upstream, UpstreamTracking, UpstreamTrackingStatus, Worktree,
+    GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder, LogSource, MergeOutcome,
+    PushOptions, REMOTE_CANCELLED_BY_USER, Remote, RemoteCommandOutput, RepoPath, ResetMode,
+    SearchCommitArgs, Upstream, UpstreamTracking, UpstreamTrackingStatus, Worktree,
 };
 use crate::stash::GitStash;
 use crate::status::{
-    DiffStat, DiffTreeType, FileStatus, GitDiffStat, GitStatus, StatusCode, TrackedStatus,
-    TreeDiff, UnmergedStatus, UnmergedStatusCode,
+    DiffStat, DiffTreeType, FileStatus, GitDiffStat, GitDiffStats, GitStatus, StatusCode,
+    TrackedStatus, TreeDiff, UnmergedStatus, UnmergedStatusCode,
 };
 use crate::{DOT_GIT, DOT_SVN, Oid, RunHook};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -682,11 +682,52 @@ fn is_within_any(path: &str, prefixes: &[RepoPath]) -> bool {
         })
 }
 
+/// Windows limits a command line to 32,767 characters.
+const MAX_TARGETS_LENGTH: usize = 16_000;
+
+/// Splits `targets` into groups that each fit on a command line.
+fn target_batches(targets: Vec<OsString>) -> Vec<Vec<OsString>> {
+    let mut batches: Vec<Vec<OsString>> = Vec::new();
+    let mut batch_length = 0;
+    for target in targets {
+        let target_length = target.len() + 3;
+        match batches.last_mut() {
+            Some(batch) if batch_length + target_length <= MAX_TARGETS_LENGTH => {
+                batch_length += target_length;
+                batch.push(target);
+            }
+            _ => {
+                batch_length = target_length;
+                batches.push(vec![target]);
+            }
+        }
+    }
+    batches
+}
+
+/// Runs a command that changes the working copy on `targets`, in as many runs as it takes.
+async fn run_on_targets(
+    svn: &SvnBinary,
+    args: &[&str],
+    targets: Vec<OsString>,
+    env: &HashMap<String, String>,
+) -> Result<()> {
+    for batch in target_batches(targets) {
+        let mut command = svn.command(args.iter().chain(&["--"]));
+        command.args(batch).envs(env.iter());
+        check_output(&command.output().await?)?;
+    }
+    Ok(())
+}
+
 /// Runs a command against `prefixes`, falling back to the whole working copy when one
 /// of them is inside an unversioned directory, which Subversion can't operate on.
 async fn run_for_prefixes(svn: &SvnBinary, args: &[&str], prefixes: &[RepoPath]) -> Result<String> {
     let args = args.iter().map(OsString::from).collect::<Vec<_>>();
-    let targets = repo_path_targets(prefixes);
+    let mut targets = repo_path_targets(prefixes);
+    if targets.iter().map(|target| target.len() + 3).sum::<usize>() > MAX_TARGETS_LENGTH {
+        targets = vec![".".into()];
+    }
     let is_whole_working_copy = targets.len() == 1 && targets[0] == ".";
     let output = svn.output_with_args(args.iter().cloned(), targets).await?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -914,6 +955,35 @@ impl GitRepository for SvnRepository {
         self.unsupported("Deleting branches")
     }
 
+    fn merge(
+        &self,
+        _branch: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>> {
+        self.unsupported("Merging")
+    }
+
+    fn cherry_pick(
+        &self,
+        _commit: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>> {
+        self.unsupported("Cherry-picking")
+    }
+
+    fn abort_merge(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        self.unsupported("Aborting a merge")
+    }
+
+    fn squash_commits(
+        &self,
+        _commits: Vec<String>,
+        _message: String,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.unsupported("Squashing commits")
+    }
+
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>> {
         async { Ok(Vec::new()) }.boxed()
     }
@@ -1015,15 +1085,13 @@ impl GitRepository for SvnRepository {
                         }
                     }
                 }
-                let mut args = vec![
-                    OsString::from("revert"),
-                    "--depth".into(),
-                    "empty".into(),
-                    "--".into(),
-                ];
-                args.extend(targets.iter().map(|path| path_target(path)));
-                let output = svn.command(args).envs(env.iter()).output().await?;
-                check_output(&output)?;
+                run_on_targets(
+                    &svn,
+                    &["revert", "--depth", "empty"],
+                    targets.iter().map(|path| path_target(path)).collect(),
+                    &env,
+                )
+                .await?;
 
                 let in_changelist = entries
                     .iter()
@@ -1032,14 +1100,7 @@ impl GitRepository for SvnRepository {
                     })
                     .map(|entry| path_target(&entry.path))
                     .collect::<Vec<_>>();
-                if !in_changelist.is_empty() {
-                    svn.run_with_args(
-                        [OsString::from("changelist"), "--remove".into(), "--".into()],
-                        in_changelist,
-                    )
-                    .await?;
-                }
-                Ok(())
+                run_on_targets(&svn, &["changelist", "--remove"], in_changelist, &env).await
             })
             .boxed()
     }
@@ -1234,22 +1295,21 @@ impl GitRepository for SvnRepository {
                     }
                 }
 
-                let run = |args: &[&str], targets: Vec<OsString>| {
-                    let mut command = svn.command(args.iter().chain(&["--"]));
-                    command.args(targets).envs(env.iter());
-                    async move {
-                        let output = command.output().await?;
-                        check_output(&output)
-                    }
-                };
                 if !to_add.is_empty() {
-                    run(&["add", "--parents", "--depth", "empty"], to_add).await?;
+                    run_on_targets(
+                        &svn,
+                        &["add", "--parents", "--depth", "empty"],
+                        to_add,
+                        &env,
+                    )
+                    .await?;
                 }
                 if !to_resolve.is_empty() {
-                    run(&["resolve", "--accept", "working"], to_resolve).await?;
+                    run_on_targets(&svn, &["resolve", "--accept", "working"], to_resolve, &env)
+                        .await?;
                 }
                 if !to_include.is_empty() {
-                    run(&["changelist", "--remove"], to_include).await?;
+                    run_on_targets(&svn, &["changelist", "--remove"], to_include, &env).await?;
                 }
                 Ok(())
             })
@@ -1290,12 +1350,13 @@ impl GitRepository for SvnRepository {
                     })
                     .map(|entry| path_target(&entry.path))
                     .collect::<Vec<_>>();
-                if to_exclude.is_empty() {
-                    return Ok(());
-                }
-                let mut command = svn.command(["changelist", IGNORE_ON_COMMIT_CHANGELIST, "--"]);
-                command.args(to_exclude).envs(env.iter());
-                check_output(&command.output().await?)
+                run_on_targets(
+                    &svn,
+                    &["changelist", IGNORE_ON_COMMIT_CHANGELIST],
+                    to_exclude,
+                    &env,
+                )
+                .await
             })
             .boxed()
     }
@@ -1339,24 +1400,17 @@ impl GitRepository for SvnRepository {
             let targets_file_contents = targets_file_contents(&plan.targets)?;
             if !plan.to_revert.is_empty() {
                 let targets = plan.to_revert.iter().map(String::as_str).map(path_target);
-                svn.run_with_args(
-                    [
-                        OsString::from("revert"),
-                        "--depth".into(),
-                        "empty".into(),
-                        "--".into(),
-                    ],
-                    targets.collect::<Vec<_>>(),
+                run_on_targets(
+                    &svn,
+                    &["revert", "--depth", "empty"],
+                    targets.collect(),
+                    &env,
                 )
                 .await?;
             }
             if !plan.to_delete.is_empty() {
                 let targets = plan.to_delete.iter().map(String::as_str).map(path_target);
-                svn.run_with_args(
-                    [OsString::from("delete"), "--".into()],
-                    targets.collect::<Vec<_>>(),
-                )
-                .await?;
+                run_on_targets(&svn, &["delete"], targets.collect(), &env).await?;
             }
 
             let mut message_file = tempfile::NamedTempFile::new()?;
@@ -1588,7 +1642,7 @@ impl GitRepository for SvnRepository {
                         let all = svn
                             .run(["diff", "--internal-diff", "--ignore-properties"])
                             .await?;
-                        let excluded = excluded_paths(&svn).await?;
+                        let excluded = excluded_paths(&svn, &[]).await?;
                         Ok(split_diff_by_file(&all)
                             .into_iter()
                             .filter(|(path, _)| !excluded.contains(*path))
@@ -1618,7 +1672,7 @@ impl GitRepository for SvnRepository {
                 let entries = match diff {
                     DiffStatType::HeadToWorktree => stats,
                     DiffStatType::HeadToIndex | DiffStatType::IndexToWorktree => {
-                        let excluded = excluded_paths(&svn).await?;
+                        let excluded = excluded_paths(&svn, &prefixes).await?;
                         let want_excluded = matches!(diff, DiffStatType::IndexToWorktree);
                         stats
                             .into_iter()
@@ -1646,6 +1700,45 @@ impl GitRepository for SvnRepository {
         _checkpoint: GitRepositoryCheckpoint,
     ) -> BoxFuture<'_, Result<()>> {
         self.unsupported("Checkpoints")
+    }
+
+    /// Runs `svn diff` and `svn status` once rather than once per kind of diff, since both
+    /// have to look at every file in the working copy when there are no prefixes.
+    fn diff_stats(&self, path_prefixes: &[RepoPath]) -> BoxFuture<'static, Result<GitDiffStats>> {
+        let svn = self.svn.clone();
+        let prefixes = path_prefixes.to_vec();
+        self.executor
+            .spawn(async move {
+                let diff_args = ["diff", "--internal-diff", "--ignore-properties", "--"];
+                let output = run_for_prefixes(&svn, &diff_args, &prefixes).await?;
+                let excluded = excluded_paths(&svn, &prefixes).await?;
+                let mut included_entries = Vec::new();
+                let mut excluded_entries = Vec::new();
+                let mut entries = Vec::new();
+                for (path, stat) in diff_stats(&output) {
+                    if !is_within_any(&path, &prefixes) {
+                        continue;
+                    }
+                    let Ok(repo_path) = RepoPath::new(&path) else {
+                        continue;
+                    };
+                    if excluded.contains(&path) {
+                        excluded_entries.push((repo_path.clone(), stat));
+                    } else {
+                        included_entries.push((repo_path.clone(), stat));
+                    }
+                    entries.push((repo_path, stat));
+                }
+                let stat = |entries: Vec<(RepoPath, DiffStat)>| GitDiffStat {
+                    entries: entries.into(),
+                };
+                Ok(GitDiffStats {
+                    head_to_worktree: stat(entries),
+                    head_to_index: stat(included_entries),
+                    index_to_worktree: stat(excluded_entries),
+                })
+            })
+            .boxed()
     }
 
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
@@ -1961,17 +2054,20 @@ async fn cat_url(svn: &SvnBinary, url: &str, revision: u64) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-async fn excluded_paths(svn: &SvnBinary) -> Result<HashSet<String>> {
-    let output = svn
-        .run([
+async fn excluded_paths(svn: &SvnBinary, prefixes: &[RepoPath]) -> Result<HashSet<String>> {
+    let output = run_for_prefixes(
+        svn,
+        &[
             "status",
             "--xml",
             "--ignore-externals",
             "--changelist",
             IGNORE_ON_COMMIT_CHANGELIST,
-            ".",
-        ])
-        .await?;
+            "--",
+        ],
+        prefixes,
+    )
+    .await?;
     Ok(parse_status(&output)?
         .into_iter()
         .filter(|entry| entry.is_excluded_from_commit())
@@ -2818,9 +2914,7 @@ fn parse_xml(xml: &str) -> Result<XmlElement> {
             let attribute = attribute?;
             element.attributes.push((
                 String::from_utf8_lossy(attribute.key.as_ref()).into_owned(),
-                attribute
-                    .normalized_value(quick_xml::XmlVersion::Explicit1_0)?
-                    .into_owned(),
+                attribute.unescape_value()?.into_owned(),
             ));
         }
         Ok(element)
@@ -3064,6 +3158,21 @@ Details</msg>
     }
 
     #[test]
+    fn test_target_batches() {
+        assert!(target_batches(Vec::new()).is_empty());
+        let targets = (0..5_000)
+            .map(|index| OsString::from(format!("Content/Folder/File{index}.uasset")))
+            .collect::<Vec<_>>();
+        let batches = target_batches(targets.clone());
+        assert!(batches.len() > 1);
+        for batch in &batches {
+            let length = batch.iter().map(|target| target.len() + 3).sum::<usize>();
+            assert!(length <= MAX_TARGETS_LENGTH);
+        }
+        assert_eq!(batches.concat(), targets);
+    }
+
+    #[test]
     fn test_targets_file_contents() {
         assert_eq!(
             targets_file_contents(&["a.txt".into(), "dir/b@2x.png".into()]).unwrap(),
@@ -3207,6 +3316,7 @@ Cannot display: file marked as a binary type.
     #[track_caller]
     fn run(directory: &Path, program: &str, args: &[&str]) -> String {
         let output = std::process::Command::new(program)
+            .envs(cfg!(target_os = "linux").then_some(("LC_ALL", "C.UTF-8")))
             .current_dir(directory)
             .args(args)
             .output()
@@ -3409,6 +3519,20 @@ Cannot display: file marked as a binary type.
                 .await
                 .contains(&("a.txt".to_string(), 1, 0))
         );
+
+        let all_stats = repository.diff_stats(&[]).await.unwrap();
+        for (diff_type, stats) in [
+            (DiffStatType::HeadToWorktree, all_stats.head_to_worktree),
+            (DiffStatType::HeadToIndex, all_stats.head_to_index),
+            (DiffStatType::IndexToWorktree, all_stats.index_to_worktree),
+        ] {
+            let stats = stats
+                .entries
+                .iter()
+                .map(|(path, stat)| (path.as_unix_str().to_string(), stat.added, stat.deleted))
+                .collect::<Vec<_>>();
+            assert_eq!(stats, diff_stats(diff_type).await);
+        }
 
         // Setting the index text to the base text, which restoring a hunk does, leaves the
         // file staged.
