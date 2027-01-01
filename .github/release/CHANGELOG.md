@@ -6,6 +6,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 
 - Show an Unreal project in the project panel as a Solution view, with your code and the engine, and a switch to all files.
 - Add the `solution_view` project setting, which picks what the Solution view shows.
+- Add Subversion support to the Git panel, the diff gutter, blame and history.
 - Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine.
 - Index new Unreal projects and their engine in about a minute, without compiling every file.
 - Fix false errors in Unreal game and plugin code that relies on the precompiled header.
