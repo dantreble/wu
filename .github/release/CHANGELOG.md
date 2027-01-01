@@ -17,6 +17,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
 - Offer to add a redirect to the config when a `UPROPERTY` is renamed in an Unreal Engine project.
 - Highlight Unreal Engine shader files (`.usf` and `.ush`) and other HLSL files.
+- Add go to definition, find references, hover and symbol search in Unreal Engine shaders, including the C++ that sets a parameter.
 - Highlight `.ini` files, including the syntax of Unreal Engine's config files.
 - Highlight Unreal Engine specifiers in `UCLASS`, `UPROPERTY`, `UFUNCTION` and similar macros in C++.
 - Speed up C++ indexing for Unreal projects that use a source-built engine on Windows.

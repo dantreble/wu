@@ -11,4 +11,8 @@ snippets = "./snippets/c++.json"
 name = "Unreal Specifiers"
 languages = ["C++"]
 
+[language_servers.unreal-shaders]
+name = "Unreal Shaders"
+languages = ["HLSL"]
+
 [debug_locators.unreal-automation-test]

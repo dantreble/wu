@@ -198,7 +198,7 @@ pub fn run(args: NewClassArgs) -> Result<()> {
     })
 }
 
-fn engine_from_setup(project: &Project) -> Option<Engine> {
+pub fn engine_from_setup(project: &Project) -> Option<Engine> {
     let marker = fs::read(project.dir.join(".wu/unreal.json")).ok()?;
     let marker: serde_json::Value = serde_json::from_slice(&marker).ok()?;
     Engine::at(Path::new(marker.get("engine_root")?.as_str()?)).ok()

@@ -7,6 +7,7 @@ use super::scanner::{
     is_keyword, is_macro_name, matching_angle, matching_angle_backwards, matching_bracket,
     matching_bracket_backwards, scan, split_arguments, tokenize, type_text,
 };
+use super::shaders::Scope;
 use super::{CodeIndex, Found};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -54,13 +55,37 @@ pub struct Document {
     /// Tokens of preprocessor lines. Their indexes follow those of `tokens`.
     directives: Vec<Token>,
     symbols: FileSymbols,
+    is_shader: bool,
 }
 
 impl Document {
+    /// A document that is read as `text`, which has the same length as `source`.
+    /// `attributes` are tokens that only `source` has.
+    pub(super) fn shader_read_as(
+        path: Arc<str>,
+        source: Vec<u8>,
+        text: &[u8],
+        attributes: Vec<Token>,
+    ) -> Self {
+        let (tokens, mut directives) = tokenize(text);
+        // Both stand outside statements, and can only name globals.
+        directives.extend(attributes);
+        directives.sort_by_key(|token| token.start);
+        Self {
+            path,
+            source,
+            tokens,
+            directives,
+            symbols: scan(text),
+            is_shader: true,
+        }
+    }
+
     pub fn new(path: Arc<str>, source: Vec<u8>) -> Self {
         let (tokens, directives) = tokenize(&source);
         let symbols = scan(&source);
         Self {
+            is_shader: false,
             path,
             source,
             tokens,
@@ -113,6 +138,12 @@ impl Document {
             })
         };
         find(&self.tokens).or_else(|| find(&self.directives).map(|index| index + self.tokens.len()))
+    }
+
+    /// The `View` in `View.ViewToClip`, from the name after it.
+    pub fn object_of(&self, index: usize) -> Option<usize> {
+        let object = index.checked_sub(2).filter(|_| !self.is_directive(index))?;
+        (self.is(index - 1, b'.') && self.tokens.get(object)?.is_identifier()).then_some(object)
     }
 
     fn body_at(&self, offset: usize) -> Option<&Body> {
@@ -292,6 +323,7 @@ pub enum Target {
 
 pub struct Resolver<'a> {
     index: &'a CodeIndex,
+    scope: Option<Scope<'a>>,
     names: RefCell<HashMap<String, Rc<Vec<Found>>>>,
     related: RefCell<HashMap<(String, String), bool>>,
 }
@@ -300,8 +332,16 @@ impl<'a> Resolver<'a> {
     pub fn new(index: &'a CodeIndex) -> Self {
         Self {
             index,
+            scope: None,
             names: RefCell::default(),
             related: RefCell::default(),
+        }
+    }
+
+    pub(super) fn for_shader(index: &'a CodeIndex, scope: Scope<'a>) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::new(index)
         }
     }
 
@@ -309,7 +349,11 @@ impl<'a> Resolver<'a> {
         if let Some(found) = self.names.borrow().get(name) {
             return found.clone();
         }
-        let found = Rc::new(self.index.symbols_named(name));
+        let found = self.index.symbols_named(name);
+        let found = Rc::new(match &self.scope {
+            Some(scope) => scope.narrow(found),
+            None => found,
+        });
         self.names
             .borrow_mut()
             .insert(name.to_string(), found.clone());
@@ -678,6 +722,24 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
+    /// Uses of exactly `target` in a document, as token indexes.
+    pub(super) fn uses_of(&self, document: &Document, name: &str, target: &[Found]) -> Vec<usize> {
+        let query = Query {
+            resolver: self,
+            document,
+        };
+        (0..document.tokens.len() + document.directives.len())
+            .filter(|index| {
+                document.text(*index) == name
+                    && matches!(
+                        query.target(*index, 0),
+                        Some(Target::Symbols(found))
+                            if found.iter().any(|found| target.contains(found))
+                    )
+            })
+            .collect()
+    }
+
     /// The declaration of a local variable, and its uses in the same function.
     pub fn local_references(&self, document: &Document, declaration: usize) -> Vec<usize> {
         let query = Query {
@@ -857,6 +919,16 @@ impl Query<'_> {
                 let members = self.member_access(token, depth);
                 if !members.is_empty() {
                     return non_empty(members);
+                }
+                // There are few shader types to confuse, and built-in ones are known.
+                if document.is_shader
+                    && (is_swizzle(name)
+                        || token
+                            .checked_sub(2)
+                            .and_then(|object| self.expression_type(object, depth + 1))
+                            .is_some())
+                {
+                    return None;
                 }
                 // The object's type is unknown; a name used by one class needs none.
                 let found = self.resolver.symbols_named(name);
@@ -1561,6 +1633,14 @@ fn accepts(symbol: &Symbol, count: Option<usize>) -> bool {
 fn non_empty(members: Vec<Member>) -> Option<Target> {
     (!members.is_empty())
         .then(|| Target::Symbols(members.into_iter().map(|member| member.found).collect()))
+}
+
+/// `Color.rgb`, `Position.xy`
+fn is_swizzle(name: &str) -> bool {
+    name.len() <= 4
+        && ["xyzw", "rgba"]
+            .iter()
+            .any(|components| name.chars().all(|letter| components.contains(letter)))
 }
 
 fn is_builtin_type(name: &str) -> bool {

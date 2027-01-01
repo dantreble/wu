@@ -1,7 +1,7 @@
 use zed::settings::LspSettings;
 use zed_extension_api::{self as zed, LanguageServerId, Result, serde_json};
 
-const SERVER_ID: &str = "unreal-ls";
+const SHADER_SERVER_ID: &str = "unreal-shaders";
 const HELPER: &str = "wu-unreal";
 const JSON_SERVER_ID: &str = "json-language-server";
 
@@ -40,16 +40,18 @@ impl zed::Extension for UnrealExtension {
 
     fn language_server_command(
         &mut self,
-        _language_server_id: &LanguageServerId,
+        language_server_id: &LanguageServerId,
         worktree: &zed::Worktree,
     ) -> Result<zed::Command> {
-        let binary = LspSettings::for_worktree(SERVER_ID, worktree)
+        let server_id = language_server_id.as_ref();
+        let is_shader_server = server_id == SHADER_SERVER_ID;
+        let binary = LspSettings::for_worktree(server_id, worktree)
             .ok()
             .and_then(|settings| settings.binary);
         let args = binary
             .as_ref()
             .and_then(|binary| binary.arguments.clone())
-            .unwrap_or_else(|| vec!["lsp".into()]);
+            .unwrap_or_else(|| vec![if is_shader_server { "shaders" } else { "lsp" }.into()]);
 
         let command = binary
             .and_then(|binary| binary.path)
@@ -59,12 +61,17 @@ impl zed::Extension for UnrealExtension {
                 if is_unreal_project {
                     format!(
                         "`{HELPER}` is not on PATH. Install it with `cargo install --path tooling/wu-unreal` \
-                         from the Wu repository, or set lsp.{SERVER_ID}.binary.path."
+                         from the Wu repository, or set lsp.{server_id}.binary.path."
                     )
                 } else {
+                    let feature = if is_shader_server {
+                        "go to definition in shaders"
+                    } else {
+                        "Unreal specifier completion"
+                    };
                     format!(
-                        "`{HELPER}` is not on PATH, so Unreal specifier completion is off. \
-                         Disable {SERVER_ID} in settings if this is not an Unreal project."
+                        "`{HELPER}` is not on PATH, so {feature} is off. \
+                         Disable {server_id} in settings if this is not an Unreal project."
                     )
                 }
             })?;
