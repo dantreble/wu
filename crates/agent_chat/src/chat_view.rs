@@ -10,7 +10,7 @@ mod mermaid;
 mod outline;
 mod persistence;
 mod queue_panel;
-mod search;
+pub(crate) mod search;
 mod side_pane;
 mod todo_panel;
 
@@ -920,7 +920,17 @@ impl ChatView {
     }
 
     fn stop(&mut self, _: &Stop, _: &mut Window, cx: &mut Context<Self>) {
-        self.session.update(cx, |session, cx| session.stop(cx));
+        self.session.update(cx, |session, cx| {
+            let optional_question = session
+                .pending_questions()
+                .first()
+                .filter(|pending| !pending.agent_is_waiting())
+                .map(|pending| pending.id().to_string());
+            match optional_question {
+                Some(id) => session.dismiss_question(&id, cx),
+                None => session.stop(cx),
+            }
+        });
     }
 
     // A tail-following list reports its anchor past the end, so clamp to the real maximum.
@@ -972,6 +982,11 @@ impl ChatView {
         if matches!(self.entries(cx).get(target), Some(Entry::User { .. })) {
             self.expanded_users.insert(target);
         }
+        self.flash_turn(turn, cx);
+        true
+    }
+
+    fn flash_turn(&mut self, turn: usize, cx: &mut Context<Self>) {
         self.revealed_turn = Some(turn);
         self._revealed_reset = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REVEALED_HIGHLIGHT).await;
@@ -982,7 +997,6 @@ impl ChatView {
             .ok();
         });
         cx.notify();
-        true
     }
 
     fn saved_text_at(&self, entry: usize, cx: &App) -> Option<String> {
