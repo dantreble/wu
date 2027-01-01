@@ -28,7 +28,7 @@ fn language_registry_key(language: betlang::Language) -> Option<&'static str> {
         betlang::Language::Groovy => "Groovy",
         betlang::Language::Haskell => "Haskell",
         betlang::Language::Html => "HTML",
-        betlang::Language::Ini => "ini",
+        betlang::Language::Ini => "INI",
         betlang::Language::Java => "Java",
         betlang::Language::JavaScript => "JavaScript",
         betlang::Language::Json => "JSON",
