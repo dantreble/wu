@@ -24,7 +24,7 @@ use crate::repository::{
 use crate::stash::GitStash;
 use crate::status::{
     DiffStat, DiffTreeType, FileStatus, GitDiffStat, GitDiffStats, GitStatus, StatusCode,
-    TrackedStatus, TreeDiff, UnmergedStatus, UnmergedStatusCode,
+    TrackedStatus, TreeDiff, TreeDiffStatus, UnmergedStatus, UnmergedStatusCode,
 };
 use crate::{DOT_GIT, DOT_SVN, Oid, RunHook};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -32,7 +32,7 @@ use askpass::IKnowWhatIAmDoingAndIHaveReadTheDocs;
 use async_channel::Sender;
 use collections::{HashMap, HashSet};
 use futures::future::{BoxFuture, Either, Shared};
-use futures::{AsyncWriteExt as _, FutureExt as _};
+use futures::{AsyncWriteExt as _, FutureExt as _, StreamExt as _, TryStreamExt as _};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, SharedString, Task};
 use parking_lot::Mutex;
@@ -683,6 +683,9 @@ fn is_within_any(path: &str, prefixes: &[RepoPath]) -> bool {
         })
 }
 
+/// How many files of a revision to download from the server at once.
+const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+
 /// Windows limits a command line to 32,767 characters.
 const MAX_TARGETS_LENGTH: usize = 16_000;
 
@@ -847,11 +850,13 @@ impl GitRepository for SvnRepository {
                 } else if let Some((rev, path)) = revision.split_once(':')
                     && let Some(revision_number) = parse_revision(rev)
                 {
-                    results.push(
-                        text_at_revision(&self.svn, path, revision_number)
-                            .await
-                            .ok(),
-                    );
+                    let text = match text_at_revision(&self.svn, path, revision_number).await {
+                        Ok(text) => Ok(text),
+                        // The file may be newer than the working copy, or may have been
+                        // somewhere else in the repository at the time.
+                        Err(_) => text_on_server(&self.svn, path, revision_number).await,
+                    };
+                    results.push(text.log_err());
                 } else {
                     results.push(None);
                 }
@@ -880,8 +885,38 @@ impl GitRepository for SvnRepository {
         })
     }
 
-    fn diff_tree(&self, _request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>> {
-        self.unsupported("Comparing branches")
+    /// Only supports comparing a revision with the one before it, which is how the history
+    /// view lists the files that a revision changed.
+    fn diff_tree(&self, request: DiffTreeType) -> BoxFuture<'_, Result<TreeDiff>> {
+        let DiffTreeType::Since { base, head } = request else {
+            return self.unsupported("Comparing branches");
+        };
+        let Some(revision) = parse_revision(&head) else {
+            return self.unsupported("Comparing branches");
+        };
+        if parse_revision(&base).is_some_and(|base| base + 1 != revision) {
+            return self.unsupported("Comparing branches");
+        }
+        let svn = self.svn.clone();
+        self.executor
+            .spawn(async move {
+                let info = parse_info(&svn.run(["info", "--xml"]).await?)?;
+                let old = Oid::from_svn_revision(revision.saturating_sub(1));
+                let entries = changed_files(&svn, &info, revision)
+                    .await?
+                    .into_iter()
+                    .map(|file| {
+                        let status = match file.kind {
+                            FileChange::Added => TreeDiffStatus::Added,
+                            FileChange::Modified => TreeDiffStatus::Modified { old },
+                            FileChange::Deleted => TreeDiffStatus::Deleted { old },
+                        };
+                        (file.path, status)
+                    })
+                    .collect();
+                Ok(TreeDiff { entries })
+            })
+            .boxed()
     }
 
     fn stash_entries(&self) -> BoxFuture<'static, Result<GitStash>> {
@@ -1137,50 +1172,76 @@ impl GitRepository for SvnRepository {
             let revision =
                 parse_revision(&commit).with_context(|| format!("unknown revision {commit}"))?;
             let info = parse_info(&svn.run(["info", "--xml"]).await?)?;
-            let working_copy_prefix = info.relative_url.trim_start_matches('^').to_string();
-            let revision_arg = revision.to_string();
-            let log = svn
-                .run(["log", "--xml", "-v", "-r", revision_arg.as_str(), "."])
-                .await?;
-            let changed_paths = parse_changed_paths(&log)?;
+            let changed_files = changed_files(&svn, &info, revision).await?;
+            let has_new = changed_files
+                .iter()
+                .any(|file| file.kind != FileChange::Deleted);
+            let has_old = changed_files
+                .iter()
+                .any(|file| file.kind != FileChange::Added);
+            let new_root = if has_new {
+                url_at_revision(&svn, &info, revision).await?
+            } else {
+                String::new()
+            };
+            let old_root = if has_old {
+                url_at_revision(&svn, &info, revision - 1).await?
+            } else {
+                String::new()
+            };
 
-            let mut files = Vec::new();
-            for changed_path in changed_paths {
-                if changed_path.kind == "dir" {
-                    continue;
-                }
-                let Some(relative) = changed_path
-                    .path
-                    .strip_prefix(&working_copy_prefix)
-                    .and_then(|relative| relative.strip_prefix('/'))
-                else {
-                    continue;
-                };
-                let Ok(repo_path) = RepoPath::new(relative) else {
-                    continue;
-                };
-                let url = format!("{}{}", info.repository_root, changed_path.path);
-                let new_content = if changed_path.action == "D" {
-                    None
-                } else {
-                    cat_url(&svn, &url, revision).await.log_err()
-                };
-                let old_content = if changed_path.action == "A" || revision == 0 {
-                    None
-                } else {
-                    cat_url(&svn, &url, revision - 1).await.ok()
-                };
-                let is_binary = [&old_content, &new_content]
-                    .into_iter()
-                    .flatten()
-                    .any(|content| content.contains(&0));
-                files.push(CommitFile {
-                    path: repo_path,
-                    old_content,
-                    new_content,
-                    is_binary,
-                });
+            // Binary files aren't shown, and can be huge, so they aren't downloaded.
+            let (deleted, remaining): (Vec<_>, Vec<_>) = changed_files
+                .iter()
+                .partition(|file| file.kind == FileChange::Deleted);
+            let mut binary_urls = binary_urls(&svn, &new_root, &remaining, revision).await;
+            if !deleted.is_empty() {
+                binary_urls
+                    .extend(self::binary_urls(&svn, &old_root, &deleted, revision - 1).await);
             }
+
+            let files = futures::stream::iter(changed_files.into_iter().map(|file| {
+                let new_url = (file.kind != FileChange::Deleted)
+                    .then(|| url_of_path(&new_root, file.path.as_unix_str()));
+                let old_url = (file.kind != FileChange::Added)
+                    .then(|| url_of_path(&old_root, file.path.as_unix_str()));
+                let is_binary = new_url
+                    .as_ref()
+                    .or(old_url.as_ref())
+                    .is_some_and(|url| binary_urls.contains(url));
+                let svn = &svn;
+                async move {
+                    if is_binary {
+                        return Ok(CommitFile {
+                            path: file.path,
+                            old_content: old_url.map(|_| Vec::new()),
+                            new_content: new_url.map(|_| Vec::new()),
+                            is_binary,
+                        });
+                    }
+                    let old_content = match old_url {
+                        Some(url) => Some(cat_url(svn, &url, revision - 1).await?),
+                        None => None,
+                    };
+                    let new_content = match new_url {
+                        Some(url) => Some(cat_url(svn, &url, revision).await?),
+                        None => None,
+                    };
+                    let is_binary = [&old_content, &new_content]
+                        .into_iter()
+                        .flatten()
+                        .any(|content| content.contains(&0));
+                    anyhow::Ok(CommitFile {
+                        path: file.path,
+                        old_content,
+                        new_content,
+                        is_binary,
+                    })
+                }
+            }))
+            .buffered(MAX_CONCURRENT_DOWNLOADS)
+            .try_collect::<Vec<_>>()
+            .await?;
             Ok(CommitDiff {
                 files,
                 is_shallow_boundary: false,
@@ -2049,6 +2110,121 @@ async fn text_at_revision(svn: &SvnBinary, path: &str, revision: u64) -> Result<
     Ok(output.stdout)
 }
 
+async fn text_on_server(svn: &SvnBinary, path: &str, revision: u64) -> Result<Vec<u8>> {
+    let info = parse_info(&svn.run(["info", "--xml"]).await?)?;
+    let root = url_at_revision(svn, &info, revision).await?;
+    cat_url(svn, &url_of_path(&root, path), revision).await
+}
+
+/// Returns where the directory that's checked out was in the repository at `revision`, which
+/// is somewhere else when it has been copied or moved since, as with a branch.
+async fn url_at_revision(svn: &SvnBinary, info: &SvnInfo, revision: u64) -> Result<String> {
+    let revision = revision.to_string();
+    let target = format!("{}@", info.url);
+    let output = svn
+        .run(["info", "--xml", "-r", &revision, "--", &target])
+        .await?;
+    Ok(parse_info(&output)?.url)
+}
+
+fn url_of_path(root: &str, path: &str) -> String {
+    let mut url = root.to_string();
+    for component in path.split('/') {
+        url.push('/');
+        url.push_str(&urlencoding::encode(component));
+    }
+    url
+}
+
+/// Lists the files that a revision changed in the directory that's checked out. The server is
+/// asked rather than the working copy, which may be older than the revision.
+async fn changed_files(svn: &SvnBinary, info: &SvnInfo, revision: u64) -> Result<Vec<ChangedFile>> {
+    let revision = revision.to_string();
+    let target = format!("{}@", info.url);
+    // Unlike the log, this also lists the files in copied and deleted directories.
+    let summary = svn
+        .run([
+            "diff",
+            "--summarize",
+            "--xml",
+            "-c",
+            &revision,
+            "--",
+            &target,
+        ])
+        .await;
+    match summary {
+        Ok(summary) => parse_diff_summary(&summary, &info.url),
+        // There's nothing to compare with in the revision that created the directory.
+        Err(error) => {
+            let log = svn
+                .run(["log", "--xml", "-v", "-r", &revision, "--", &target])
+                .await?;
+            let relative_url = info.relative_url.trim_start_matches('^');
+            let relative_url = urlencoding::decode(relative_url)?;
+            let directory = relative_url.trim_end_matches('/');
+            let changed_paths = parse_changed_paths(&log)?;
+            let is_created = directory.is_empty()
+                || changed_paths.iter().any(|changed_path| {
+                    changed_path.action != "D"
+                        && (changed_path.path == directory
+                            || path_ancestors(directory)
+                                .any(|ancestor| changed_path.path == ancestor))
+                });
+            if !is_created {
+                return Err(error);
+            }
+            Ok(changed_paths
+                .iter()
+                .filter(|changed_path| changed_path.kind != "dir" && changed_path.action != "D")
+                .filter_map(|changed_path| {
+                    let path = changed_path
+                        .path
+                        .strip_prefix(directory)?
+                        .strip_prefix('/')?;
+                    Some(ChangedFile {
+                        path: RepoPath::new(path).ok()?,
+                        kind: FileChange::Added,
+                    })
+                })
+                .collect())
+        }
+    }
+}
+
+/// Returns the URLs of the files that Subversion has marked as binary.
+async fn binary_urls(
+    svn: &SvnBinary,
+    root: &str,
+    files: &[&ChangedFile],
+    revision: u64,
+) -> HashSet<String> {
+    let targets = files
+        .iter()
+        .map(|file| format!("{}@{revision}", url_of_path(root, file.path.as_unix_str())).into())
+        .collect();
+    let mut binary_paths = HashSet::default();
+    for batch in target_batches(targets) {
+        let args = ["proplist", "--xml", "-v", "--"].map(OsString::from);
+        if let Some(paths) = svn
+            .run_with_args(args, batch)
+            .await
+            .and_then(|properties| parse_binary_paths(&properties))
+            .log_err()
+        {
+            binary_paths.extend(paths);
+        }
+    }
+    // Subversion doesn't escape the same characters, so the unescaped URLs are compared.
+    files
+        .iter()
+        .map(|file| url_of_path(root, file.path.as_unix_str()))
+        .filter(|url| {
+            urlencoding::decode(url).is_ok_and(|decoded| binary_paths.contains(decoded.as_ref()))
+        })
+        .collect()
+}
+
 async fn cat_url(svn: &SvnBinary, url: &str, revision: u64) -> Result<Vec<u8>> {
     let output = svn
         .output_with_args(
@@ -2677,6 +2853,74 @@ fn parse_log(xml: &str) -> Result<Vec<SvnCommit>> {
         .flat_map(|log| log.children_named("logentry"))
         .filter_map(parse_commit)
         .collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileChange {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Debug, PartialEq)]
+struct ChangedFile {
+    path: RepoPath,
+    kind: FileChange,
+}
+
+/// Parses the output of `svn diff --summarize --xml`, which gives the full URL of each path.
+fn parse_diff_summary(xml: &str, root: &str) -> Result<Vec<ChangedFile>> {
+    let root = urlencoding::decode(root)?;
+    let document = parse_xml(xml)?;
+    let mut files = Vec::new();
+    for path in document
+        .children_named("diff")
+        .flat_map(|diff| diff.children_named("paths"))
+        .flat_map(|paths| paths.children_named("path"))
+    {
+        if path.attribute("kind") == Some("dir") {
+            continue;
+        }
+        let url = urlencoding::decode(path.text.trim())?;
+        let Some(relative) = url
+            .strip_prefix(root.as_ref())
+            .and_then(|relative| relative.strip_prefix('/'))
+        else {
+            log::warn!("svn listed a changed file outside {root}: {url}");
+            continue;
+        };
+        files.push(ChangedFile {
+            path: RepoPath::new(relative)?,
+            kind: match path.attribute("item") {
+                Some("added") => FileChange::Added,
+                Some("deleted") => FileChange::Deleted,
+                _ => FileChange::Modified,
+            },
+        });
+    }
+    Ok(files)
+}
+
+/// Parses the output of `svn proplist --xml -v`, returning the unescaped paths whose
+/// `svn:mime-type` makes Subversion treat them as binary.
+fn parse_binary_paths(xml: &str) -> Result<Vec<String>> {
+    let document = parse_xml(xml)?;
+    let mut paths = Vec::new();
+    for target in document
+        .children_named("properties")
+        .flat_map(|properties| properties.children_named("target"))
+    {
+        let is_binary = target.children_named("property").any(|property| {
+            let mime_type = property.text.trim();
+            property.attribute("name") == Some("svn:mime-type")
+                && !mime_type.starts_with("text/")
+                && !matches!(mime_type, "image/x-xbitmap" | "image/x-xpixmap")
+        });
+        if is_binary && let Some(path) = target.attribute("path") {
+            paths.push(urlencoding::decode(path)?.into_owned());
+        }
+    }
+    Ok(paths)
 }
 
 #[derive(Debug, PartialEq)]
@@ -4170,6 +4414,176 @@ Cannot display: file marked as a binary type.
         assert_eq!(
             commit_diff.files[0].new_content.as_deref(),
             Some(&b"two\n"[..])
+        );
+    }
+
+    #[gpui::test]
+    async fn test_files_changed_in_revision(cx: &mut TestAppContext) {
+        if !svn_available() {
+            return;
+        }
+        cx.executor().allow_parking();
+        let root = tempfile::tempdir().unwrap();
+        let (url, working_copy) = create_working_copy(
+            root.path(),
+            &[
+                ("a.txt", "one\n"),
+                ("old/x.txt", "x\n"),
+                ("old/y.txt", "y\n"),
+            ],
+        );
+        let commit = |message: &str| {
+            run(&working_copy, "svn", &["commit", "-q", "-m", message]);
+            run(&working_copy, "svn", &["update", "-q"]);
+        };
+
+        // r3
+        write_file(&working_copy, "a.txt", "two\n");
+        write_file(&working_copy, "dir with space/naïve 100%41@2x.txt", "new\n");
+        write_file(&working_copy, "dir with space/asset.bin", "\0\0binary");
+        run(&working_copy, "svn", &["add", "-q", "dir with space"]);
+        run(
+            &working_copy,
+            "svn",
+            &[
+                "propset",
+                "-q",
+                "svn:mime-type",
+                "application/octet-stream",
+                "dir with space/asset.bin",
+            ],
+        );
+        commit("Change and add");
+        // r4
+        run(&working_copy, "svn", &["copy", "-q", "old", "copied"]);
+        write_file(&working_copy, "copied/x.txt", "changed\n");
+        commit("Copy a directory");
+        // r5
+        run(&working_copy, "svn", &["delete", "-q", "old"]);
+        commit("Delete a directory");
+        // r6 and r7
+        let branch_url = url.replace("/trunk", "/my branch");
+        run(
+            &working_copy,
+            "svn",
+            &["copy", "-q", "-m", "Branch", &url, &branch_url],
+        );
+        run(&working_copy, "svn", &["switch", "-q", &branch_url]);
+        write_file(&working_copy, "a.txt", "three\n");
+        commit("Change on the branch");
+        // All of these revisions are newer than the working copy, except the first.
+        run(&working_copy, "svn", &["switch", "-q", "-r", "2", &url]);
+
+        async fn changes(
+            repository: &SvnRepository,
+            revision: u64,
+            cx: &TestAppContext,
+        ) -> Vec<(String, char)> {
+            let sha = Oid::from_svn_revision(revision);
+            let tree_diff = repository
+                .diff_tree(DiffTreeType::Since {
+                    base: format!("{sha}^").into(),
+                    head: sha.to_string().into(),
+                })
+                .await
+                .unwrap();
+            let mut changes = tree_diff
+                .entries
+                .iter()
+                .map(|(path, status)| {
+                    let status = match status {
+                        TreeDiffStatus::Added => 'A',
+                        TreeDiffStatus::Modified { .. } => 'M',
+                        TreeDiffStatus::Deleted { .. } => 'D',
+                    };
+                    (path.as_unix_str().to_string(), status)
+                })
+                .collect::<Vec<_>>();
+            changes.sort();
+
+            let commit_diff = repository
+                .load_commit(sha.to_string(), false, cx.to_async())
+                .await
+                .unwrap();
+            let mut commit_changes = commit_diff
+                .files
+                .iter()
+                .map(|file| {
+                    let status = match (&file.old_content, &file.new_content) {
+                        (None, Some(_)) => 'A',
+                        (Some(_), None) => 'D',
+                        _ => 'M',
+                    };
+                    (file.path.as_unix_str().to_string(), status)
+                })
+                .collect::<Vec<_>>();
+            commit_changes.sort();
+            assert_eq!(changes, commit_changes, "r{revision}");
+            changes
+        }
+        let expected = |changes: &[(&str, char)]| {
+            changes
+                .iter()
+                .map(|(path, status)| (path.to_string(), *status))
+                .collect::<Vec<_>>()
+        };
+
+        let repository = open(&working_copy, cx);
+        assert_eq!(changes(&repository, 1, cx).await, expected(&[]));
+        assert_eq!(
+            changes(&repository, 2, cx).await,
+            expected(&[("a.txt", 'A'), ("old/x.txt", 'A'), ("old/y.txt", 'A')])
+        );
+        assert_eq!(
+            changes(&repository, 3, cx).await,
+            expected(&[
+                ("a.txt", 'M'),
+                ("dir with space/asset.bin", 'A'),
+                ("dir with space/naïve 100%41@2x.txt", 'A'),
+            ])
+        );
+        assert_eq!(
+            changes(&repository, 4, cx).await,
+            expected(&[("copied/x.txt", 'A'), ("copied/y.txt", 'A')])
+        );
+        assert_eq!(
+            changes(&repository, 5, cx).await,
+            expected(&[("old/x.txt", 'D'), ("old/y.txt", 'D')])
+        );
+
+        let sha = Oid::from_svn_revision(3).to_string();
+        let commit_diff = repository
+            .load_commit(sha.clone(), false, cx.to_async())
+            .await
+            .unwrap();
+        let asset = commit_diff
+            .files
+            .iter()
+            .find(|file| file.path == repo_path("dir with space/asset.bin"))
+            .unwrap();
+        assert!(asset.is_binary);
+        // It wasn't downloaded.
+        assert_eq!(asset.new_content.as_deref(), Some(&b""[..]));
+        // Opening a file that isn't in the working copy yet.
+        assert_eq!(
+            repository
+                .load_revisions(vec![format!("{sha}:dir with space/naïve 100%41@2x.txt")])
+                .await
+                .unwrap(),
+            [Some(b"new\n".to_vec())]
+        );
+
+        // The history of a branch goes back to where it was copied from.
+        run(&working_copy, "svn", &["switch", "-q", &branch_url]);
+        let repository = open(&working_copy, cx);
+        assert_eq!(
+            changes(&repository, 7, cx).await,
+            expected(&[("a.txt", 'M')])
+        );
+        assert_eq!(changes(&repository, 6, cx).await, expected(&[]));
+        assert_eq!(
+            changes(&repository, 5, cx).await,
+            expected(&[("old/x.txt", 'D'), ("old/y.txt", 'D')])
         );
     }
 
