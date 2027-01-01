@@ -14,12 +14,15 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 const DATABASE_FILE: &str = "compile_commands.json";
+const CHECKSUM_EXTENSION: &str = "checksum";
 
 /// A prepared header takes about 260 MB on disk and half a minute to build.
 const MINIMUM_FILES: usize = 4;
@@ -259,6 +262,33 @@ fn write_if_changed(path: &Path, contents: &str) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
 }
 
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+fn checksum(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = DefaultHasher::new();
+    let mut buffer = vec![0; 1 << 20];
+    loop {
+        let length = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if length == 0 {
+            return Ok(format!("{:016x}", hasher.finish()));
+        }
+        hasher.write(buffer.get(..length).unwrap_or_default());
+    }
+}
+
+/// clangd trusts the contents of a prepared header, and crashes on damaged ones.
+fn is_intact(prepared: &Path) -> bool {
+    fs::read_to_string(prepared.with_extension(CHECKSUM_EXTENSION))
+        .is_ok_and(|expected| checksum(prepared).is_ok_and(|actual| actual == expected))
+}
+
 /// Builds the prepared headers that are missing or out of date, and deletes those
 /// no file uses any more.
 pub fn build(output_dir: &Path, clangd: &Path, log: impl Fn(&str)) -> Result<()> {
@@ -278,12 +308,19 @@ pub fn build(output_dir: &Path, clangd: &Path, log: impl Fn(&str)) -> Result<()>
             continue;
         };
         used.extend(Path::new(header).file_stem().map(|stem| stem.to_owned()));
-        if !Path::new(prepared).is_file() {
+        let prepared = Path::new(prepared);
+        if prepared.is_file() && !is_intact(prepared) {
+            log("clangd's prepared header is damaged, preparing it again");
+            fs::remove_file(prepared)
+                .with_context(|| format!("deleting {}", prepared.display()))?;
+        }
+        let previous = modified(prepared);
+        if previous.is_none() {
             log("Preparing Unreal's shared header for clangd, which takes about a minute…");
         }
         let output = Command::new(clangd)
             .arg(format!("--check={header}"))
-            .arg(format!("--check-build-pch={prepared}"))
+            .arg(format!("--check-build-pch={}", prepared.display()))
             .arg(format!("--compile-commands-dir={}", output_dir.display()))
             .arg("--log=error")
             .stdin(Stdio::null())
@@ -297,6 +334,11 @@ pub fn build(output_dir: &Path, clangd: &Path, log: impl Fn(&str)) -> Result<()>
                 output.status,
                 message.join("\n")
             );
+        }
+        if modified(prepared) != previous {
+            let path = prepared.with_extension(CHECKSUM_EXTENSION);
+            fs::write(&path, checksum(prepared)?)
+                .with_context(|| format!("writing {}", path.display()))?;
         }
     }
     for entry in fs::read_dir(output_dir)? {
@@ -410,6 +452,25 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(output.join(DATABASE_FILE)).unwrap()).unwrap();
         assert_eq!(database.len(), 2);
         assert_eq!(database[0]["output"], json!(game));
+    }
+
+    #[test]
+    fn notices_damaged_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = dir.path().join("1.pch");
+        fs::write(&prepared, vec![1; 3 << 20]).unwrap();
+        assert!(!is_intact(&prepared));
+        fs::write(
+            prepared.with_extension(CHECKSUM_EXTENSION),
+            checksum(&prepared).unwrap(),
+        )
+        .unwrap();
+        assert!(is_intact(&prepared));
+
+        let mut contents = fs::read(&prepared).unwrap();
+        contents[2 << 20] = 0;
+        fs::write(&prepared, contents).unwrap();
+        assert!(!is_intact(&prepared));
     }
 
     #[cfg(unix)]
