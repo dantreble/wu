@@ -98,6 +98,16 @@ Windows), after anything you already have there. Nothing is written to the
 engine. The rule applies to every project you open with clangd on that engine;
 delete it to undo.
 
+A normal Unreal build includes a precompiled header in every file, and
+UnrealBuildTool leaves it out of the compile database. On Windows setup adds the same
+header back for your modules and plugins, so clangd does not report types that your
+code gets from it as missing. The project does not need to be built first.
+
+This costs memory and time: on a UE 5.7 game, a file took about 1.8 GB while it
+loaded and 0.5 GB after, and 43 seconds instead of 17 to show its first errors. Up to
+6 files load at once. If opening many tabs runs out of memory, lower `-j=6` in
+`.wu/settings.json`: with `-j=2`, six files peaked at 3.3 GB instead of 9.
+
 The engine is outside your project folder, where clangd would ignore the
 project's compile database, so `.wu/settings.json` starts clangd with
 `--compile-commands-dir=.`. If you set that option yourself, setup keeps yours.
