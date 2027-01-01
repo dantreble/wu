@@ -160,8 +160,9 @@ unreal_engine_symbols Engine
 
 This works for any engine or engine plugin module, and for several at once. To load
 modules in every session, list them in `.wu/debugger/engine-modules.txt`, one name per
-line. Each one adds to the debugger's memory use, large ones such as `Engine` the most,
-and its corrected symbols take as much disk space again. An engine from the Epic Games
+line. Each one adds to the debugger's memory use: loading `Engine` took it from about
+306 MB to 660 MB on a small project, and to 1.1 GB after some stepping. Its corrected
+symbols take as much disk space again. An engine from the Epic Games
 Launcher needs its "Editor symbols for debugging" option installed.
 
 Source paths are mapped so that breakpoints match: recent engines record files
