@@ -133,11 +133,14 @@ The engine is read one folder at a time as you open it, so it costs little memor
 and it stays out of Ctrl+P and project search. Engine files use the project's clangd
 (`language_servers_for_folders`).
 
-Backups, patches, archives, logs and IDE settings inside those folders are left out
-too. `solution_view.hide` lists them.
+Inside those folders only known file types are listed, such as C++, shaders, config
+and scripts, so assets and stray backups stay out. Files with no extension are always listed,
+because some C++ headers have none. Folders with nothing else in them
+are left out too. A new file of another type is missing from the tree until you add
+its type or switch to All Files.
 
-To show more, add to `solution_view.show` in `.wu/settings.json`, for example
-`"Tools"`. Setup adds its own entries back if you remove them. This needs a Wu built
+To show more, edit `.wu/settings.json`: add folders to `solution_view.show`, such as
+`"Tools"`, and file types to `solution_view.files`, such as `"*.lua"`. Setup adds its own entries back if you remove them. This needs a Wu built
 from this fork.
 
 `wu-unreal open --engine-folder` opens the engine as a second project folder

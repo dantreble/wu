@@ -2355,6 +2355,7 @@
   //   "solution_view": {
   //     "name": "My Game",
   //     "show": ["*.uproject", "Config", "Source"],
+  //     "files": ["*.{h,cpp,cs,ini}"],
   //     "folders": { "C:/UnrealEngine/Engine": { "show": ["Source"] } }
   //   }
   // LSP Specific settings.

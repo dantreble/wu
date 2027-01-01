@@ -899,12 +899,16 @@ fn write_solution_view(path: &Path, project: &Project, engine: &Engine) -> Resul
                 "*.uproject", "Config", "Content/Python", "Platforms", "Plugins",
                 "Shaders", "Source",
             ],
-            // Left behind by other tools, inside the folders above.
-            "hide": [
-                "**/*.{bak,old,orig,rej,tmp,temp}",
-                "**/*.{patch,diff}",
-                "**/*.{7z,zip,rar,tar,gz,tgz}",
-                "**/*.{log,DotSettings,user,suo}",
+            // The file types to show inside the folders above. Files without an
+            // extension, such as some C++ headers, are always shown.
+            "files": [
+                "*.{h,hh,hpp,hxx,inl,ipp,inc,c,cc,cpp,cxx,m,mm,ispc,isph,cu,cuh,asm,natvis}",
+                "*.{usf,ush,hlsl,hlsli,glsl,glsli,glslfx}",
+                "*.{uproject,uplugin,uprogram,cs,csproj,cmake,gradle,rc,def}",
+                "*.{ini,json,xml,yaml,yml,toml,plist,csv,proto,idl}",
+                "*.{py,lua,bat,cmd,ps1,sh,command}",
+                "*.{java,kt,kts,swift,js,ts,tsx,css,less,html}",
+                "*.{md,rst,txt}",
             ],
             "folders": folders,
         } }),
@@ -1341,6 +1345,7 @@ mod tests {
             json!({ "solution_view": {
                 "name": "My Game",
                 "show": ["Tools"],
+                "files": ["*.lua"],
                 "folders": { old_engine: {}, "D:/Library": {} },
             } })
             .to_string(),
@@ -1356,7 +1361,7 @@ mod tests {
         let show = view["show"].as_array().unwrap();
         assert_eq!(show.len(), 8);
         assert!(show.contains(&json!("Tools")) && show.contains(&json!("Source")));
-        assert_eq!(view["hide"].as_array().unwrap().len(), 4);
+        assert_eq!(view["files"].as_array().unwrap().len(), 8);
         let folders = view["folders"].as_object().unwrap();
         assert!(!folders.contains_key(old_engine));
         assert!(folders.contains_key("D:/Library"));

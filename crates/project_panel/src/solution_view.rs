@@ -2,7 +2,7 @@ use collections::BTreeMap;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use settings::{RegisterSetting, Settings};
 use util::{ResultExt as _, rel_path::RelPath};
-use worktree::{Entry, Snapshot};
+use worktree::{Entry, EntryKind, Snapshot};
 
 /// A project's `solution_view` setting.
 #[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
@@ -22,17 +22,18 @@ pub(crate) struct SolutionFolder {
 #[derive(Clone, Debug)]
 pub(crate) struct SolutionFilter {
     show: Option<Vec<String>>,
-    hide: Vec<String>,
-    /// `None` shows everything that is not hidden.
+    files: Option<Vec<String>>,
+    /// `None` shows every folder.
     shown: Option<GlobSet>,
-    hidden: GlobSet,
+    /// The file names to show inside those folders. `None` shows every file.
+    listed: Option<GlobSet>,
     /// The folders on the way to something shown.
     parents: GlobSet,
 }
 
 impl PartialEq for SolutionFilter {
     fn eq(&self, other: &Self) -> bool {
-        self.show == other.show && self.hide == other.hide
+        self.show == other.show && self.files == other.files
     }
 }
 
@@ -41,14 +42,19 @@ impl Settings for SolutionViewSettings {
         let Some(solution_view) = content.project.solution_view.clone() else {
             return Self::default();
         };
-        let hide = solution_view.hide.unwrap_or_default();
+        let files = solution_view.files;
         Self {
-            root: SolutionFolder::new(solution_view.name, solution_view.show, &hide),
+            root: SolutionFolder::new(solution_view.name, solution_view.show, files.clone()),
             folders: solution_view
                 .folders
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(path, folder)| (path, SolutionFolder::new(folder.name, folder.show, &hide)))
+                .map(|(path, folder)| {
+                    (
+                        path,
+                        SolutionFolder::new(folder.name, folder.show, files.clone()),
+                    )
+                })
                 .collect(),
         }
     }
@@ -61,17 +67,16 @@ impl SolutionViewSettings {
 }
 
 impl SolutionFolder {
-    fn new(name: Option<String>, show: Option<Vec<String>>, hide: &[String]) -> Self {
+    fn new(name: Option<String>, show: Option<Vec<String>>, files: Option<Vec<String>>) -> Self {
         Self {
             name,
-            filter: (show.is_some() || !hide.is_empty())
-                .then(|| SolutionFilter::new(show, hide.to_vec())),
+            filter: (show.is_some() || files.is_some()).then(|| SolutionFilter::new(show, files)),
         }
     }
 }
 
 impl SolutionFilter {
-    fn new(show: Option<Vec<String>>, hide: Vec<String>) -> Self {
+    fn new(show: Option<Vec<String>>, files: Option<Vec<String>>) -> Self {
         let parents = show
             .iter()
             .flatten()
@@ -84,10 +89,10 @@ impl SolutionFilter {
             .collect::<Vec<_>>();
         Self {
             shown: show.as_deref().map(glob_set),
-            hidden: glob_set(&hide),
+            listed: files.as_deref().map(glob_set),
             parents: glob_set(&parents),
             show,
-            hide,
+            files,
         }
     }
 
@@ -96,21 +101,49 @@ impl SolutionFilter {
         if path.is_empty() {
             return true;
         }
-        let matches = |globs: &GlobSet| {
-            path.ancestors()
-                .any(|path| globs.is_match(path.as_unix_str()))
+        let in_shown_folder = match &self.shown {
+            Some(shown) if shown.is_match(path.as_unix_str()) => {
+                // Named in the settings, so shown whatever its type.
+                return !entry.is_dir() || self.lists_folder(entry, snapshot);
+            }
+            Some(shown) => path
+                .ancestors()
+                .any(|path| shown.is_match(path.as_unix_str())),
+            None => true,
         };
-        if matches(&self.hidden) {
-            return false;
-        }
-        if self.shown.as_ref().is_none_or(matches) {
-            return true;
+        if in_shown_folder {
+            return if entry.is_dir() {
+                self.lists_folder(entry, snapshot)
+            } else {
+                self.lists_file(entry)
+            };
         }
         entry.is_dir()
             && self.parents.is_match(path.as_unix_str())
             && snapshot
                 .child_entries(path)
                 .any(|child| self.shows(child, snapshot))
+    }
+
+    /// Files without an extension are always listed: some C++ headers have
+    /// none, and a glob cannot name such files.
+    fn lists_file(&self, file: &Entry) -> bool {
+        self.listed.as_ref().is_none_or(|listed| {
+            file.path
+                .file_name()
+                .is_some_and(|name| !name.contains('.') || listed.is_match(name))
+        })
+    }
+
+    /// Leaves out folders that hold only files that are not listed. An empty
+    /// folder may be one the user just made, and one that is not loaded yet
+    /// may hold anything, so those stay.
+    fn lists_folder(&self, folder: &Entry, snapshot: &Snapshot) -> bool {
+        if self.listed.is_none() || folder.kind != EntryKind::Dir {
+            return true;
+        }
+        let mut children = snapshot.child_entries(&folder.path).peekable();
+        children.peek().is_none() || children.any(|child| self.shows(child, snapshot))
     }
 }
 
