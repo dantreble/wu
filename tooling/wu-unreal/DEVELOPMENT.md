@@ -75,6 +75,10 @@ this work.
 - **LLDB cannot read locals held in half of an XMM register**, and MSVC describes
   parameters twice in optimized code. That is why the script corrects a copy of
   the PDB. LLDB's scripted frame providers were tried first and crashed.
+- **DebugGame has its own editor executable** in Unreal Engine 5,
+  `UnrealEditor-Win64-DebugGame.exe`. The Development one ignores `-debug` and loads the
+  project's Development modules. The engine's modules are listed in
+  `UnrealEditor.modules` for both.
 - **clangd shows 0% for a couple of minutes** on opening a project it has already
   indexed. It is loading the saved index, not starting again.
 - **Changing what the scanner finds needs a new `MAGIC`** in
@@ -122,18 +126,15 @@ this work.
 - **Indexing the engine for the first time is slow.** The index is not shared
   between projects or PCs. `--index project` skips engine `.cpp` files.
   This only affects projects on clangd's index (`--indexer clangd`).
-- **Coming forward can fail and stay failed.** If Windows refuses once,
-  `SetActiveWindow` still marks Wu as active, so `is_window_active()` is wrong and
-  later stops skip the request. Calling `activate_window` on every stop, and
-  returning early in `activate` (`crates/gpui_windows/src/window.rs`) when
-  `GetForegroundWindow()` is already this window, should fix it.
-- **Not tried yet:** opening a Blueprint usage in a running Unreal Editor (the
-  plugin has not been compiled since `WuBlueprintOpener` was added), the
-  `DebugGame` scenario, and a source build of the engine with the current
-  debugger script.
-
-- **Not tried yet:** the `DebugGame` scenario, and a source build of the engine
-  with the current debugger script. Also coming forward again after Windows refuses
-  once.
+- **Not tried yet:** coming forward again after Windows refuses once.
+- **Tested, but not through Wu's own window:** both debug scenarios,
+  `unreal_engine_symbols`, `engine-modules.txt` and stepping into the engine and back
+  out, with CodeLLDB 1.12.3 and a source build of Unreal 5.9. Skipping containers on
+  Step Into was tried on one call only.
+- **Step Into can still stop in an inlined function** that `STEP_OVER` in the debugger
+  script does not cover. Its caller's locals are then one frame up, and leaving the
+  engine function takes one more step out.
+- **LLDB sometimes lists the project's module twice.** Breakpoints and memory use were
+  unaffected; the cause is unknown.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.

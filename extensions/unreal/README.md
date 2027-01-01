@@ -221,6 +221,24 @@ builds, then launches the editor under CodeLLDB. On Windows it also:
 - shows the name and class of Unreal objects and pointers to them, the label of
   actors, and vectors, rotators and transforms on one line.
 
+To step into an engine module, or set breakpoints in it, load its symbols too. While
+the debugger is stopped, enter its name in the debug console:
+
+```
+unreal_engine_symbols Engine
+```
+
+This works for any engine or engine plugin module, and for several at once. To load
+modules in every session, list them in `.wu/debugger/engine-modules.txt`, one name per
+line. Each one adds to the debugger's memory use: loading `Engine` took it from about
+306 MB to 660 MB on a small project, and to 1.1 GB after some stepping. Its corrected
+symbols take as much disk space again. An engine from the Epic Games
+Launcher needs its "Editor symbols for debugging" option installed.
+
+Step Into skips members of arrays and smart pointers, and so any function they call,
+such as a sort predicate: set a breakpoint there instead. To stop skipping them, enter
+`settings set target.process.thread.step-avoid-regexp ^std::` in the debug console.
+
 Source paths are mapped so that breakpoints match: recent engines record files
 under `Z:\UEVFS` instead of their real folder.
 
@@ -301,7 +319,7 @@ These need Wu itself to change, not an extension:
   and arrays and sets with inline allocators are not formatted.
 - In `Development` builds the compiler drops some variables entirely, and those
   show as unavailable. Use the `DebugGame` scenario to see them all.
-- On Windows, breakpoints and stepping work in your project's code, not in the
-  engine's. Engine frames in the call stack show names only, and those can be
-  the nearest exported function. To load all symbols, copy the debug scenario
-  under a label without `UE: ` and delete its `unreal_project_symbols` line.
+- On Windows, breakpoints and stepping work in your project's code and in the engine
+  modules you load symbols for. Frames of other engine modules show names only, and
+  those can be the nearest exported function. To load all symbols, copy the debug
+  scenario under a label without `UE: ` and delete its `unreal_project_symbols` line.

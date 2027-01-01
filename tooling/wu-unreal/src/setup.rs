@@ -409,7 +409,7 @@ fn automation_test_tasks(
             ),
         ] {
             let mut args = vec![uproject.clone()];
-            if configuration == "DebugGame" {
+            if configuration == "DebugGame" && engine.debug_game_is_an_argument() {
                 args.push("-debug".into());
             }
             args.extend([
@@ -534,7 +534,7 @@ pub fn tasks(project: &Project, engine: &Engine, platform: Platform) -> Vec<Valu
             TargetKind::Editor => {
                 for configuration in engine.editor_configurations() {
                     let mut args = vec![uproject.clone()];
-                    if *configuration == "DebugGame" {
+                    if *configuration == "DebugGame" && engine.debug_game_is_an_argument() {
                         args.push("-debug".into());
                     }
                     tasks.push(task(
@@ -667,7 +667,7 @@ pub fn debug_scenarios(project: &Project, engine: &Engine, platform: Platform) -
         .iter()
         .map(|configuration| {
             let mut args = vec![path_string(&project.uproject)];
-            if *configuration == "DebugGame" {
+            if *configuration == "DebugGame" && engine.debug_game_is_an_argument() {
                 args.push("-debug".into());
             }
             editor_scenario(
@@ -706,7 +706,7 @@ fn editor_scenario(
         "sourceMap": source_map(project, engine, platform),
     });
     if platform == Platform::Win64 {
-        scenario["preRunCommands"] = json!(debugger_commands(project, configuration));
+        scenario["preRunCommands"] = json!(debugger_commands(project, engine, configuration));
     }
     scenario
 }
@@ -782,11 +782,17 @@ fn windows_sdk() -> Option<PathBuf> {
 }
 
 /// LLDB commands that load the project's symbols only, and Unreal formatters.
-fn debugger_commands(project: &Project, configuration: &str) -> Vec<String> {
+fn debugger_commands(project: &Project, engine: &Engine, configuration: &str) -> Vec<String> {
     let manifest = if configuration == "Development" {
         "UnrealEditor.modules".to_string()
     } else {
         format!("UnrealEditor-Win64-{configuration}.modules")
+    };
+    // DebugGame builds the project without optimization, but not the engine.
+    let engine_manifest = if configuration == "Debug" {
+        manifest.as_str()
+    } else {
+        "UnrealEditor.modules"
     };
     // LLDB treats a backslash as an escape character.
     let path = |path: &Path| path_string(path).replace('\\', "/");
@@ -796,8 +802,9 @@ fn debugger_commands(project: &Project, configuration: &str) -> Vec<String> {
             path(&project.dir.join(DEBUGGER_SCRIPT))
         ),
         format!(
-            "unreal_project_symbols \"{}\" {manifest}",
-            path(&project.dir)
+            "unreal_project_symbols \"{}\" {manifest} \"{}\" {engine_manifest}",
+            path(&project.dir),
+            path(&engine.root.join("Engine")),
         ),
     ]
 }
@@ -1372,8 +1379,16 @@ mod tests {
         assert_eq!(debug.len(), 2);
         assert_eq!(debug[0]["build"], "UE: Build ShooterEditor (Development)");
         let commands = |scenario: &Value| scenario["preRunCommands"].to_string();
-        assert!(commands(&debug[0]).contains(" UnrealEditor.modules"));
-        assert!(commands(&debug[1]).contains(" UnrealEditor-Win64-DebugGame.modules"));
+        let engine_folder = path_string(&engine.root.join("Engine")).replace('\\', "/");
+        let engine_modules = format!("\\\"{engine_folder}\\\" UnrealEditor.modules");
+        assert!(commands(&debug[0]).contains(&format!(" UnrealEditor.modules {engine_modules}")));
+        assert!(commands(&debug[1]).contains(&format!(
+            " UnrealEditor-Win64-DebugGame.modules {engine_modules}"
+        )));
+        let program = |scenario: &Value| scenario["program"].as_str().unwrap().to_owned();
+        assert!(program(&debug[0]).ends_with("UnrealEditor.exe"));
+        assert!(program(&debug[1]).ends_with("UnrealEditor-Win64-DebugGame.exe"));
+        assert_eq!(debug[1]["args"].as_array().unwrap().len(), 1);
         assert!(!commands(&debug[0]).contains("\\\\"), "LLDB escapes");
         let folder = project.dir.file_name().unwrap().to_string_lossy();
         assert_eq!(
