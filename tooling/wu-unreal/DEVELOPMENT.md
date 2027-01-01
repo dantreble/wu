@@ -81,17 +81,14 @@ this work.
   later stops skip the request. Calling `activate_window` on every stop, and
   returning early in `activate` (`crates/gpui_windows/src/window.rs`) when
   `GetForegroundWindow()` is already this window, should fix it.
-- **Stepping into an engine function can stop in an inlined one first**, such as
-  `TObjectPtr::operator bool` or one in `Array.h`. The locals list is then the inlined
-  function's, and stepping out leaves only that function. LLDB's `step-avoid-regexp`
-  might skip these, but could also skip the function being stepped into. Not tried.
-- **Stepping out of an engine function to the project** is not confirmed.
+- **Tested, but not through Wu's own window:** both debug scenarios,
+  `unreal_engine_symbols`, `engine-modules.txt` and stepping into the engine and back
+  out, with CodeLLDB 1.12.3 and a source build of Unreal 5.9. Skipping containers on
+  Step Into was tried on one call only.
+- **Step Into can still stop in an inlined function** that `STEP_OVER` in the debugger
+  script does not cover. Its caller's locals are then one frame up, and leaving the
+  engine function takes one more step out.
 - **LLDB sometimes lists the project's module twice.** Breakpoints and memory use were
   unaffected; the cause is unknown.
-
-Breakpoints, stepping in and `unreal_engine_symbols` were tested with CodeLLDB 1.12.3
-on a source build of Unreal 5.9, in Development and DebugGame, through a script that
-talks to CodeLLDB the way Wu does. On a small project, the debugger used about 306 MB at
-the first breakpoint, 660 MB after loading Engine and 1.1 GB after stepping around in it.
 - **Behind upstream:** this branch is based on Wu 1.7.0.
 - The extension's README lists the limits that need changes to Wu.

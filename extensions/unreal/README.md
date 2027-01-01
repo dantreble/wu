@@ -165,6 +165,10 @@ line. Each one adds to the debugger's memory use: loading `Engine` took it from 
 symbols take as much disk space again. An engine from the Epic Games
 Launcher needs its "Editor symbols for debugging" option installed.
 
+Step Into skips members of arrays and smart pointers, and so any function they call,
+such as a sort predicate: set a breakpoint there instead. To stop skipping them, enter
+`settings set target.process.thread.step-avoid-regexp ^std::` in the debug console.
+
 Source paths are mapped so that breakpoints match: recent engines record files
 under `Z:\UEVFS` instead of their real folder.
 

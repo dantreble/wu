@@ -24,6 +24,10 @@ SYMBOLS_FOLDER = os.path.join(".wu", "debugger", "symbols")
 ENGINE_MODULES_FILE = os.path.join(".wu", "debugger", "engine-modules.txt")
 SYMBOL_READERS = ("native-pdb", "pdb")
 
+# Step Into skips these, or it stops in their inlined members first, where the
+# engine function's locals are hidden. `^std::` is LLDB's own default.
+STEP_OVER = "^(std::|(TObjectPtr|TArray|TSharedPtr|TSharedRef|TWeakObjectPtr|TUniquePtr)<)"
+
 
 # Symbols
 
@@ -893,6 +897,7 @@ def __lldb_init_module(debugger, _):
     # NVIDIA's shader compiler exports the function this feature puts a breakpoint
     # on, and calls it for every shader, so the editor all but stops while loading.
     debugger.HandleCommand("settings set plugin.jit-loader.gdb.enable off")
+    debugger.HandleCommand("settings set target.process.thread.step-avoid-regexp " + STEP_OVER)
     for command in ("unreal_project_symbols", "unreal_engine_symbols"):
         debugger.HandleCommand("command script add -f %s.%s %s" % (__name__, command, command))
 
