@@ -3,6 +3,7 @@
 //! Writes the project model Wu needs: `.wu/tasks.json`, `.wu/debug.json`,
 //! `.wu/settings.json`, `.wu/unreal.json`, `.clangd` and `compile_commands.json`.
 
+use crate::build_files::BuildFiles;
 use crate::clangd_proxy;
 use crate::engine::{Engine, Platform};
 use crate::engine_database::{
@@ -166,9 +167,15 @@ fn update_compile_database(
             full_is_fresh = false;
         }
     }
+    let mut build_files = None;
     if !full_is_fresh {
+        // Other engines generate the database in a folder of its own.
+        build_files = (!engine.is_source_build).then(|| BuildFiles::read(project));
         // Generates the headers too.
         generate_compile_database(project, engine, options, &database_dir)?;
+        if let Some(build_files) = &mut build_files {
+            build_files.stop_watching();
+        }
     }
     if options.refresh_sources {
         println!("{HEADERS_READY}");
@@ -233,6 +240,7 @@ fn update_compile_database(
     let mut roots = virtual_roots(project, engine, options.platform).to_vec();
     roots.extend(toolchain_roots(&entries, options.platform));
     copy_response_files(&mut entries, &database_dir.join("project"), &roots)?;
+    drop(build_files);
     let mut merged = Vec::new();
     if options.index_scope != IndexScope::Project {
         let module_names = match options.index_scope {
