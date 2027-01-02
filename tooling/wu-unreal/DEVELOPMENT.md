@@ -14,7 +14,7 @@ covers using it.
 | Blueprint usages: search and cache, C++ symbols, results | `blueprint_files.rs`, `cpp_symbols.rs`, `blueprint_results.rs` in `tooling/wu-unreal/src` |
 | Redirects for renamed properties | `property_redirects.rs` in `tooling/wu-unreal/src`, offered by `offer_property_redirect` in `crates/editor/src/lsp_ext.rs` |
 | Opening a usage from Wu's results | `open_blueprint_usage` in `crates/editor/src/lsp_ext.rs`, then `WuBlueprintOpener.cpp` in the plugin |
-| Naming conventions: clang-tidy's rules, booleans, names for extracted variables | `naming.rs`, `clangd_proxy/extraction.rs` in `tooling/wu-unreal/src`; redirect after the quick fix in `renamed_by_action`, `crates/editor/src/lsp_ext.rs` |
+| Naming conventions: clang-tidy's rules, booleans, names for extracted variables | `naming.rs`, `clangd_proxy/tweaks.rs` in `tooling/wu-unreal/src`; redirect after the quick fix in `renamed_by_action`, `crates/editor/src/lsp_ext.rs` |
 | New Unreal Class dialog; its files and class list come from the helper's `new-class` command | `crates/unreal_ui`, `tooling/wu-unreal/src/new_class.rs` |
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
 | Our own clangd: patches, building, what to ship | `tooling/clangd` |

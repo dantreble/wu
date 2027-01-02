@@ -374,6 +374,8 @@ offers a redirect for a `UPROPERTY`.
 Extracting an expression to a variable names it after the expression, as in
 `ActorLocation` for `GetActorLocation()` and `bIsHidden` for `IsHidden()`, and avoids
 names that would hide a member. An extracted function is called `Extracted`.
+clangd's refactorings otherwise format the lines around a change in LLVM's style. They
+leave those lines alone now, unless the project has a `.clang-format`.
 The names of variables, and the check of booleans, need wu's own index
 (`--indexer wu`, the default).
 

@@ -7,28 +7,38 @@ use crate::lsp::offset_at;
 use crate::naming::{self, EXTRACTED_FUNCTION, EXTRACTED_VARIABLE, Suggestion};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-pub struct Extraction {
+pub struct Tweak {
     uri: String,
-    is_function: bool,
+    kind: TweakKind,
 }
 
-impl Extraction {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TweakKind {
+    ExtractVariable,
+    ExtractFunction,
+    /// "Replace with deduced type"
+    ExpandDeducedType,
+    Other,
+}
+
+impl Tweak {
     /// From wu's request to run a command.
     pub fn requested(message: &Value) -> Option<Self> {
         if message.pointer("/params/command")? != "clangd.applyTweak" {
             return None;
         }
         let argument = message.pointer("/params/arguments/0")?;
-        let is_function = match argument.get("tweakID")?.as_str()? {
-            "ExtractVariable" => false,
-            "ExtractFunction" => true,
-            _ => return None,
-        };
         Some(Self {
             uri: argument.get("file")?.as_str()?.to_string(),
-            is_function,
+            kind: match argument.get("tweakID")?.as_str()? {
+                "ExtractVariable" => TweakKind::ExtractVariable,
+                "ExtractFunction" => TweakKind::ExtractFunction,
+                "ExpandDeducedType" => TweakKind::ExpandDeducedType,
+                _ => TweakKind::Other,
+            },
         })
     }
 }
@@ -130,35 +140,55 @@ impl Variable {
 }
 
 impl Proxy {
-    /// Gives clangd's edit an Unreal name. Leaves an edit that it does not
-    /// understand as it is.
-    pub(super) fn name_extracted(&self, extraction: &Extraction, edit: &mut Value) {
-        let Some(path) = path_of(&extraction.uri) else {
-            return;
-        };
-        let Some(text) = lock(&self.documents).get(&path).cloned() else {
-            return;
-        };
+    /// Gives what clangd extracted an Unreal name, and keeps the formatting of the
+    /// code around clangd's edit.
+    pub(super) fn correct_tweak(&self, tweak: &Tweak, edit: &mut Value) {
         let Some(changes) = edit.get_mut("changes").and_then(Value::as_object_mut) else {
             return;
         };
-        if extraction.is_function {
-            for edits in changes.values_mut() {
-                replace_name(edits, EXTRACTED_FUNCTION, "Extracted");
+        for (uri, edits) in changes {
+            let Some(path) = path_of(uri) else {
+                continue;
+            };
+            let open = lock(&self.documents).get(&path).cloned();
+            let text = match open {
+                Some(text) => text,
+                None => match crate::code_index::read_source(Path::new(&path)) {
+                    Ok(contents) => Arc::new(String::from_utf8_lossy(&contents).into_owned()),
+                    Err(_) => continue,
+                },
+            };
+            let has_format_file = has_format_file(Path::new(&path));
+            match tweak.kind {
+                TweakKind::ExtractVariable => {
+                    let list = edits.as_array().map_or(&[][..], Vec::as_slice);
+                    if let Some(variable) = Variable::find(&text, list) {
+                        let name = self.variable_name(tweak, &path, &text, &variable);
+                        if has_format_file {
+                            replace_name(edits, EXTRACTED_VARIABLE, &name);
+                        } else {
+                            *edits = json!(variable.edits(&text, &name));
+                        }
+                        continue;
+                    }
+                }
+                TweakKind::ExtractFunction => {
+                    replace_name(edits, EXTRACTED_FUNCTION, "Extracted");
+                }
+                TweakKind::ExpandDeducedType if !has_format_file => {
+                    for edit in edits.as_array_mut().into_iter().flatten() {
+                        put_pointers_by_type(&text, edit);
+                    }
+                }
+                TweakKind::ExpandDeducedType | TweakKind::Other => {}
             }
-            return;
+            if !has_format_file && let Some(edits) = edits.as_array_mut() {
+                keep_formatting(&text, edits);
+            }
         }
-        let Some(edits) = changes
-            .iter_mut()
-            .find(|(uri, _)| path_of(uri).as_ref() == Some(&path))
-            .map(|(_, edits)| edits)
-        else {
-            return;
-        };
-        let Some(variable) = Variable::find(&text, edits.as_array().map_or(&[], Vec::as_slice))
-        else {
-            return;
-        };
+    }
+
+    fn variable_name(&self, tweak: &Tweak, path: &str, text: &str, variable: &Variable) -> String {
         let expression = &text[variable.expression.clone()];
         let mut suggestion = naming::suggest(expression);
         if !suggestion.is_boolean {
@@ -166,9 +196,9 @@ impl Proxy {
                 .before_name
                 .split_whitespace()
                 .any(|word| word == "bool")
-                || self.is_boolean(extraction, &text, &variable, &suggestion);
+                || self.is_boolean(tweak, text, variable, &suggestion);
         }
-        let document = Document::new(path.as_str().into(), text.as_bytes().to_vec());
+        let document = Document::new(path.into(), text.as_bytes().to_vec());
         let is_taken = |name: &str| {
             let offset = variable.expression.start;
             self.is_index_ready
@@ -179,20 +209,15 @@ impl Proxy {
                     })
                 })
                 .flatten()
-                .unwrap_or_else(|| find_word(&text, name).is_some())
+                .unwrap_or_else(|| find_word(text, name).is_some())
         };
-        let name = suggestion.name(is_taken);
-        if has_format_file(Path::new(&path)) {
-            replace_name(edits, EXTRACTED_VARIABLE, &name);
-        } else {
-            *edits = json!(variable.edits(&text, &name));
-        }
+        suggestion.name(is_taken)
     }
 
     /// Asks clangd for the type of the function or member that gives the value.
     fn is_boolean(
         &self,
-        extraction: &Extraction,
+        tweak: &Tweak,
         text: &str,
         variable: &Variable,
         suggestion: &Suggestion,
@@ -203,7 +228,7 @@ impl Proxy {
         let answer = self.ask_clangd(
             "textDocument/hover",
             json!({
-                "textDocument": { "uri": extraction.uri },
+                "textDocument": { "uri": tweak.uri },
                 "position": position_at(text, variable.expression.start + offset),
             }),
         );
@@ -229,6 +254,89 @@ fn has_format_file(path: &Path) -> bool {
     path.ancestors().skip(1).any(|folder| {
         folder.join(".clang-format").is_file() || folder.join("_clang-format").is_file()
     })
+}
+
+/// Writes `AActor* Owner`, as Unreal does, for clangd's `AActor *Owner`.
+fn put_pointers_by_type(text: &str, edit: &mut Value) {
+    let old = range_of(text, edit).and_then(|range| text.get(range));
+    let new = edit.get("newText").and_then(Value::as_str);
+    let (Some(old), Some(new)) = (old, new) else {
+        return;
+    };
+    if new.trim().is_empty() {
+        return;
+    }
+    let mut type_name = new.replace(" *", "*").replace(" &", "&");
+    if type_name.trim_end() == type_name {
+        type_name.push_str(&old[old.trim_end().len()..]);
+    }
+    edit["newText"] = json!(type_name);
+}
+
+/// Undoes what LLVM's style does to the code that clangd's edits go between, and
+/// indents new lines like that code.
+fn keep_formatting(text: &str, edits: &mut Vec<Value>) {
+    edits.retain_mut(|edit| {
+        let old = range_of(text, edit).and_then(|range| text.get(range));
+        let new = edit.get("newText").and_then(Value::as_str);
+        let (Some(old), Some(new)) = (old, new) else {
+            return true;
+        };
+        if old.trim().is_empty() && new.trim().is_empty() {
+            return false;
+        }
+        edit["newText"] = json!(with_formatting_of(old, new, text.contains("\n\t")));
+        true
+    });
+}
+
+fn with_formatting_of(old: &str, new: &str, uses_tabs: bool) -> String {
+    let core = new.trim();
+    let (new_start, new_end) = new.split_at(new.len() - new.trim_start().len());
+    let new_end = &new_end[core.len()..];
+    // All of `old` can be the space before a new statement.
+    let old_start = &old[..old.len() - old.trim_start().len()];
+    let old_end = &old[old.trim_end().len()..];
+    let choose = |old: &str, new: &str| {
+        if old.is_empty() || new.is_empty() {
+            new
+        } else {
+            old
+        }
+        .to_string()
+    };
+    let old_end = if old_end.is_empty() && old.trim().is_empty() {
+        old
+    } else {
+        old_end
+    };
+    let start = choose(old_start, new_start);
+    let end = choose(old_end, new_end);
+
+    // How deep the code here is, in clangd's spaces and as it was.
+    let indentation = |space: &str| space.rsplit_once('\n').map(|(_, line)| line.to_string());
+    let (clangd_indentation, own_indentation) = [(new_start, old_start), (new_end, old_end)]
+        .into_iter()
+        .find_map(|(new, old)| Some((indentation(new)?.len(), indentation(old)?)))
+        .unwrap_or_default();
+    let mut lines = core.split('\n');
+    let mut code = lines.next().unwrap_or("").to_string();
+    for line in lines {
+        code.push('\n');
+        let content = line.trim_start_matches(' ');
+        let depth = (line.len() - content.len()).checked_sub(clangd_indentation);
+        match depth {
+            // The lines of a raw string are part of its value.
+            _ if core.contains("R\"") => code.push_str(line),
+            Some(depth) if uses_tabs && !content.trim().is_empty() => {
+                code.push_str(&own_indentation);
+                code.push_str(&"\t".repeat(depth.div_ceil(2)));
+                code.push_str(content);
+            }
+            _ => code.push_str(line),
+        }
+    }
+    format!("{start}{code}{end}")
 }
 
 fn replace_name(edits: &mut Value, old: &str, new: &str) {
@@ -403,6 +511,55 @@ mod tests {
             .as_deref(),
             Some("{\n\tauto Name = B[1];\n\tif (A &&  Name.C) {}\n}")
         );
+    }
+
+    #[test]
+    fn keeps_the_formatting_around_other_edits() {
+        let text = "{\n\tauto  A = B();\n\n\tswitch (A)\n\t{\n\t}\n}";
+        let replace = |old: &str, new: &str| {
+            let start = text.find(old).unwrap();
+            edit(text, start..start + old.len(), new)
+        };
+        let mut edits = vec![
+            replace("\n\t", "\n        "),
+            replace("auto", "float"),
+            replace(" B", "\n            B"),
+            replace("\n\n\t", "\n\n        "),
+        ];
+        edits[2] = replace(" B", "\n            C");
+        keep_formatting(text, &mut edits);
+        let new_texts: Vec<_> = edits.iter().map(|edit| &edit["newText"]).collect();
+        assert_eq!(new_texts, ["float", " C"]);
+
+        assert_eq!(
+            with_formatting_of(
+                "\n\t",
+                "\n        case A:\n          break;\n        ",
+                true
+            ),
+            "\n\tcase A:\n\t\tbreak;\n\t"
+        );
+        assert_eq!(
+            with_formatting_of("", "void A() {\n  B(C,\n    D);\n}\n", true),
+            "void A() {\n\tB(C,\n\t\tD);\n}\n"
+        );
+        let raw = "R\"(a\n  b)\"";
+        assert_eq!(with_formatting_of("\"a\"", raw, true), raw);
+    }
+
+    #[test]
+    fn puts_pointers_by_the_type() {
+        let text = "auto Owner; auto& Item;";
+        for (old, new, expected) in [
+            ("auto ", "AActor *", "AActor* "),
+            ("auto&", "AActor *&", "AActor*&"),
+            ("auto", "TArray<AActor *>", "TArray<AActor*>"),
+        ] {
+            let start = text.find(old).unwrap();
+            let mut edit = edit(text, start..start + old.len(), new);
+            put_pointers_by_type(text, &mut edit);
+            assert_eq!(edit["newText"], expected);
+        }
     }
 
     #[test]

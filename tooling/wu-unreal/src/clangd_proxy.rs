@@ -4,9 +4,9 @@
 //! Questions about the rest of the code are answered from wu's own index, so
 //! nothing waits for clangd to compile the engine.
 
-mod extraction;
 mod rename;
 mod temporary_files;
+mod tweaks;
 
 use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
@@ -20,7 +20,6 @@ use crate::naming::{self, BooleanName};
 use crate::setup::{DATABASE_DIR, DATABASE_FILE, MODULES_FILE, SCOPE_FILE};
 use crate::shared_pch;
 use anyhow::{Context as _, Result};
-use extraction::Extraction;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use temporary_files::TemporaryFiles;
+use tweaks::Tweak;
 use url::Url;
 
 /// How long clangd may take to improve on an answer the index already has. It
@@ -112,8 +112,8 @@ struct Proxy {
     /// Booleans with the wrong name in the open files that are checked for it, for
     /// each version that clangd has not reported on yet.
     booleans: Mutex<HashMap<String, VecDeque<(Option<i64>, Arc<Vec<BooleanName>>)>>>,
-    /// What clangd was last asked to extract.
-    extraction: Mutex<Option<Extraction>>,
+    /// The refactoring that clangd was last asked for.
+    tweak: Mutex<Option<Tweak>>,
     /// Files whose contents the index has not seen.
     changed: Mutex<HashSet<String>>,
     client: Mutex<BufWriter<std::io::Stdout>>,
@@ -177,7 +177,7 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         next_request: AtomicU64::new(0),
         documents: Mutex::default(),
         booleans: Mutex::default(),
-        extraction: Mutex::default(),
+        tweak: Mutex::default(),
         changed: Mutex::default(),
         client: Mutex::new(BufWriter::new(std::io::stdout())),
         clangd: Mutex::new(clangd_input),
@@ -255,7 +255,7 @@ impl Proxy {
                 return Ok(());
             }
         }
-        if !lock(&self.booleans).is_empty() || lock(&self.extraction).is_some() {
+        if !lock(&self.booleans).is_empty() || lock(&self.tweak).is_some() {
             let envelope: Envelope = serde_json::from_slice(&body)?;
             match envelope.method.as_deref() {
                 Some("textDocument/publishDiagnostics") => {
@@ -264,16 +264,16 @@ impl Proxy {
                     return self.send_to_client(&message);
                 }
                 Some("workspace/applyEdit") => {
-                    if let Some(extraction) = lock(&self.extraction).take() {
+                    if let Some(tweak) = lock(&self.tweak).take() {
                         let mut message: Value = serde_json::from_slice(&body)?;
                         let proxy = self.clone();
                         // Naming asks clangd, whose answer this thread has to read.
                         std::thread::spawn(move || {
                             if let Some(edit) = message.pointer_mut("/params/edit") {
-                                proxy.name_extracted(&extraction, edit);
+                                proxy.correct_tweak(&tweak, edit);
                             }
                             if let Err(error) = proxy.send_to_client(&message) {
-                                eprintln!("wu-unreal: extracting: {error:#}");
+                                eprintln!("wu-unreal: refactoring: {error:#}");
                             }
                         });
                         return Ok(());
@@ -323,7 +323,7 @@ impl Proxy {
                     .unwrap_or("")
                     .to_string();
                 if command != ADD_MODULE_COMMAND && command != naming::RENAME_COMMAND {
-                    *lock(&self.extraction) = Extraction::requested(&message);
+                    *lock(&self.tweak) = Tweak::requested(&message);
                     return self.send_to_clangd(&body);
                 }
                 let id = envelope.id.context("a request without an id")?;
