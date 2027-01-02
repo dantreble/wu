@@ -12798,6 +12798,24 @@ impl LspStore {
         }
     }
 
+    /// Stops a server whose extension is going away. Unlike a stop that the user
+    /// asked for, it starts again when a reload brings the extension back.
+    pub fn stop_removed_language_server(
+        &mut self,
+        name: LanguageServerName,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let servers = HashSet::from_iter([LanguageServerSelector::Name(name)]);
+        if self.as_local().is_none() {
+            return self.stop_language_servers_for_buffers(Vec::new(), servers, cx);
+        }
+        let (_, task) = self.stop_local_language_servers_for_buffers(&[], servers, cx);
+        cx.background_spawn(async move {
+            task.await;
+            Ok(())
+        })
+    }
+
     fn restart_local_language_servers_for_buffers(
         &mut self,
         buffers: Vec<Entity<Buffer>>,
