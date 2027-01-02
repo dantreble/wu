@@ -3,6 +3,7 @@
 mod asset;
 mod blueprint_files;
 mod blueprint_results;
+mod build_files;
 mod build_rules;
 mod clangd_proxy;
 mod code_index;

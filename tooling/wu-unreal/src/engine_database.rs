@@ -157,7 +157,8 @@ fn is_unsupported_flag(line: &str) -> bool {
 
 /// Points each entry at a copy of its response files in `response_dir`, with
 /// `virtual_roots` replaced. Building the project rewrites the originals, and
-/// recent engines then use a drive that exists only while the build runs.
+/// recent engines then use a drive that exists only while the build runs. Copies
+/// the headers with the module's definitions too, which a build also rewrites.
 pub fn copy_response_files(
     entries: &mut [Value],
     response_dir: &Path,
@@ -197,16 +198,20 @@ fn copy_response_file(
         return Ok(copy.clone());
     }
     // Modules can have files of the same name.
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let target = response_dir.join(format!("{:016x}.{name}", hasher.finish()));
+    let target = response_dir.join(format!("{}.{name}", hash_of(&key)));
     let copy = forward_slashes(&target);
     copies.insert(key, copy.clone());
 
     let mut lines = Vec::new();
     for line in read_lines(path)? {
         let line = replace_virtual_roots(&line, virtual_roots);
+        if let Some(definitions) = line.strip_prefix("/FI").map(unquote)
+            && let Some(copy) = copy_definitions(Path::new(definitions), response_dir)?
+        {
+            lines.push(format!("/FI\"{copy}\""));
+            continue;
+        }
         match line
             .strip_prefix('@')
             .map(|nested| Path::new(unquote(nested)))
@@ -221,6 +226,38 @@ fn copy_response_file(
     fs::write(&target, lines.join("\n"))
         .with_context(|| format!("writing {}", target.display()))?;
     Ok(copy)
+}
+
+/// Copies `Definitions.h` and the like, with what they include from beside them.
+/// The names stay, because that is how they are included and recognized. `None`
+/// for other headers.
+fn copy_definitions(path: &Path, response_dir: &Path) -> Result<Option<String>> {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let is_definitions = name.starts_with("Definitions.") || name.starts_with("SharedDefinitions.");
+    if !is_definitions || !path.is_file() {
+        return Ok(None);
+    }
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let target_folder = response_dir.join(hash_of(&normalize_path(&folder.to_string_lossy())));
+    let target = target_folder.join(name);
+    if !target.exists() {
+        fs::create_dir_all(&target_folder)?;
+        fs::copy(path, &target).with_context(|| format!("copying {}", path.display()))?;
+        for line in read_lines(path)? {
+            if let Some(included) = line.strip_prefix("#include ").map(unquote) {
+                copy_definitions(&folder.join(included), response_dir)?;
+            }
+        }
+    }
+    Ok(Some(forward_slashes(&target)))
+}
+
+fn hash_of(text: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 fn replace_virtual_roots(line: &str, virtual_roots: &[(String, PathBuf)]) -> String {
@@ -938,8 +975,13 @@ mod tests {
         let response_file = project.join("Game.cpp.obj.rsp");
         let build = r#""Z:/UEVFS/Game/Game.cpp"
 @"Z:/UEVFS/Game/Game.Shared.rsp"
-/Fo"Z:\UEVFS\Game\Game.obj""#;
+/Fo"Z:\UEVFS\Game\Game.obj"
+/FI"Z:/UEVFS/Game/Definitions.Game.h"
+/FI"Z:/UEVFS/Game/Other.h""#;
         fs::write(&response_file, build).unwrap();
+        let include = "#include \"SharedDefinitions.Engine.h\"";
+        fs::write(project.join("Definitions.Game.h"), include).unwrap();
+        fs::write(project.join("SharedDefinitions.Engine.h"), "#define A").unwrap();
         let mut entries = vec![json!({
             "file": "Game.cpp",
             "command": format!("\"cl.exe\" @\"{}\" ", response_file.display()),
@@ -951,7 +993,13 @@ mod tests {
 
         let response_dir = dir.path().join("copies");
         copy_response_files(&mut entries, &response_dir, &roots).unwrap();
-        fs::write(&response_file, "rewritten by a build").unwrap();
+        for file in [
+            &response_file,
+            &project.join("Definitions.Game.h"),
+            &project.join("SharedDefinitions.Engine.h"),
+        ] {
+            fs::write(file, "rewritten by a build").unwrap();
+        }
 
         let (compiler, copy) = split_command(entries[0]["command"].as_str().unwrap()).unwrap();
         assert_eq!(compiler, "\"cl.exe\"");
@@ -961,6 +1009,12 @@ mod tests {
         assert!(lines[2].starts_with(&format!("/Fo\"{project}/Game")));
         let shared = Path::new(unquote(lines[1].strip_prefix('@').unwrap()));
         assert!(shared.starts_with(&response_dir), "{}", shared.display());
+        let definitions = Path::new(unquote(lines[3].strip_prefix("/FI").unwrap()));
+        assert!(definitions.starts_with(&response_dir));
+        assert_eq!(read_lines(definitions).unwrap(), [include]);
+        let nested = definitions.with_file_name("SharedDefinitions.Engine.h");
+        assert_eq!(read_lines(&nested).unwrap(), ["#define A"]);
+        assert_eq!(lines[4], format!("/FI\"{project}/Other.h\""));
         assert_eq!(read_lines(shared).unwrap(), [r#"/I "C:/UE/Engine/Source""#]);
     }
 

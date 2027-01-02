@@ -70,7 +70,7 @@ this work.
 - **Building an Unreal project rewrites its response files** with paths under
   `Z:\UEVFS`, a drive that exists only during the build. The project, engine,
   compiler and Windows SDK are all affected. clangd reads our copies in
-  `.wu/compile-database/project` instead.
+  `.wu/compile-database/project` instead, also of the `Definitions.h` they name.
 - **`GenerateClangDatabase` always passes `-NoPCH`.** `add_precompiled_headers`
   repeats UnrealBuildTool's choice of header from `modules.json`, and uses the
   header's source because the wrappers exist only after a build.
@@ -117,10 +117,11 @@ this work.
   accepts anything that ends in `b`.
 - **clangd rereads its compile database at most every 5 seconds**, so a refresh
   waits that long before telling clangd to compile the open files again.
-- **`GenerateClangDatabase` makes the next build compile everything**, because in an
-  installed engine it rewrites the normal build's response files. For a class that
-  was added, a refresh only runs `-Mode=UnrealHeaderTool`, and clangd borrows the
-  compile command of a file nearby.
+- **`GenerateClangDatabase` overwrites the normal build's files** in an installed
+  engine, and the next build then compiles everything: 388 steps instead of 6 in a
+  game on 5.7. `build_files.rs` puts them back. For a class that was added, a refresh
+  only runs `-Mode=UnrealHeaderTool`, and clangd borrows the compile command of a file
+  nearby.
 - **clangd does not notice a missing header that appears later.** It looks again when
   any open file is saved, so a refresh ends by sending it a `didSave`.
 - **Windows cannot replace a mapped file.** Each saved index gets a new name, and
