@@ -18,8 +18,14 @@ To change this code, start with `tooling/wu-unreal/DEVELOPMENT.md`.
 
 ## Install
 
-On Windows, a package made with `script/package-unreal.ps1` needs no Rust: unzip
-it and run `install.cmd`, then skip to step 3. To install from source:
+On 64-bit Windows, download `wu-unreal-setup-x86_64.exe` from
+[this fork's releases](https://github.com/dantreble/wu/releases) and run it. It needs
+no administrator rights, and no Rust or clangd. It is not signed, so Windows may warn
+you: choose **More info**, then **Run anyway**. Then skip to step 4. You also need
+Unreal Engine and the Visual Studio C++ tools it builds with.
+
+The same release has a zip for PCs that do not allow installers: unzip it and run
+`install.cmd`, then skip to step 3. To install from source:
 
 1. Install the helper (needs Rust):
 
@@ -303,7 +309,9 @@ save it, and restart the Unreal Editor to load it.
 `UFUNCTION` or `UPROPERTY` also lists the Blueprints that use it: child classes,
 calls, events, property reads and writes, event dispatchers and changed
 defaults. Selecting one opens it in Unreal at the graph node, starting Unreal if
-it is not running. Opening needs the plugin (install step 4) and a Wu built from
+it is not running. The results show where the Blueprint is in Unreal's Content
+folder, such as `Content/Doors/`, or `MyPlugin/Content/` for a plugin. Opening
+needs the plugin (install step 4) and a Wu built from
 this fork; in other builds the result opens as text.
 
 wu-unreal reads the saved assets itself, so Unreal does not have to run. It keeps

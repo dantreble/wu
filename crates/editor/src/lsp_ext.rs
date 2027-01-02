@@ -36,9 +36,31 @@ use workspace::{
 
 /// Lists what a Blueprint uses. Written by `wu-unreal`, the Unreal language server.
 const BLUEPRINT_USAGES_EXTENSION: &str = "blueprint-usages";
+const BLUEPRINT_USAGES_DIRECTORY: &str = ".wu/blueprint-usages/";
 const OPEN_BLUEPRINT_COMMAND: &str = "unreal.openBlueprint";
 const FIND_REDIRECT_COMMAND: &str = "unreal.findPropertyRedirect";
 const ADD_REDIRECT_COMMAND: &str = "unreal.addPropertyRedirect";
+
+/// The asset that a list of Blueprint usages is about, as a path in Unreal's
+/// Content folders. The list for the package `/Game/Doors/BP_Door` is
+/// `.wu/blueprint-usages/Game/Doors/BP_Door.blueprint-usages`, and stands for
+/// `Content/Doors/BP_Door`. Other packages start with the name of their plugin.
+pub(crate) fn blueprint_content_path(list_path: &str) -> Option<String> {
+    let path = list_path
+        .strip_suffix(BLUEPRINT_USAGES_EXTENSION)?
+        .strip_suffix('.')?
+        .replace('\\', "/");
+    let (project, package) = path.split_once(BLUEPRINT_USAGES_DIRECTORY)?;
+    if !project.is_empty() && !project.ends_with('/') {
+        return None;
+    }
+    let (mount, asset) = package.split_once('/')?;
+    Some(if mount == "Game" {
+        format!("{project}Content/{asset}")
+    } else {
+        format!("{project}{mount}/Content/{asset}")
+    })
+}
 
 /// Opens the usage on `row` in the Unreal Editor if `buffer` lists Blueprint
 /// usages. Returns false if the buffer should open as usual.
@@ -466,7 +488,34 @@ mod tests {
 
     use crate::{MoveToEnd, editor_tests::init_test, test::build_editor_with_project};
 
-    use super::find_specific_language_server_in_selection;
+    use super::{blueprint_content_path, find_specific_language_server_in_selection};
+
+    #[test]
+    fn test_blueprint_content_path() {
+        for (list, asset) in [
+            (
+                r".wu\blueprint-usages\Game\Doors\BP_Door.blueprint-usages",
+                Some("Content/Doors/BP_Door"),
+            ),
+            (
+                ".wu/blueprint-usages/Game/BP_Door.blueprint-usages",
+                Some("Content/BP_Door"),
+            ),
+            (
+                ".wu/blueprint-usages/Extra/UI/WBP_Menu.blueprint-usages",
+                Some("Extra/Content/UI/WBP_Menu"),
+            ),
+            (
+                "MyGame/.wu/blueprint-usages/Game/BP_Door.blueprint-usages",
+                Some("MyGame/Content/BP_Door"),
+            ),
+            ("Source/Door.cpp", None),
+            ("Notes/Door.blueprint-usages", None),
+            (".wu/blueprint-usages/Game/BP_Door.txt", None),
+        ] {
+            assert_eq!(blueprint_content_path(list).as_deref(), asset, "{list}");
+        }
+    }
 
     #[gpui::test]
     async fn test_find_language_server_at_end_of_file(cx: &mut TestAppContext) {
