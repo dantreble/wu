@@ -8,6 +8,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Add the `solution_view` project setting, which picks what the Solution view shows.
 - Add Subversion support to the Git panel, the diff gutter, blame and history.
 - Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine.
+- Warn about C++ names that break Unreal's naming conventions, with a fix that renames them, and name extracted variables after their expression.
 - Index new Unreal projects and their engine in about a minute, without compiling every file.
 - Fix false errors in Unreal game and plugin code that relies on the precompiled header.
 - Load Unreal C++ files several times faster and use less memory on Windows when the helper is installed with its own clangd.

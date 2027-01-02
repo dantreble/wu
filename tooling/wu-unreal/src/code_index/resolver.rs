@@ -146,6 +146,59 @@ impl Document {
         (self.is(index - 1, b'.') && self.tokens.get(object)?.is_identifier()).then_some(object)
     }
 
+    /// Whether this names a parameter of a function that is only declared here, so
+    /// that nothing else refers to it.
+    pub fn is_declared_parameter(&self, index: usize) -> bool {
+        let Some(token) = self.tokens.get(index).filter(|token| token.is_identifier()) else {
+            return false;
+        };
+        let has_type_before = index.checked_sub(1).is_some_and(|before| {
+            let before = &self.tokens[before];
+            let text = before.text(&self.source);
+            before.is(b'*')
+                || before.is(b'&')
+                || before.is(b'>')
+                || text == "&&"
+                || before.is_identifier()
+                    && !matches!(
+                        text,
+                        "const" | "class" | "struct" | "enum" | "typename" | "volatile"
+                    )
+        });
+        let ends = [b',', b')', b'=', b'[']
+            .iter()
+            .any(|byte| self.is(index + 1, *byte));
+        if !has_type_before || !ends || self.body_at(token.start).is_some() {
+            return false;
+        }
+        let mut before = index;
+        let mut is_first = true;
+        while let Some(previous) = before.checked_sub(1) {
+            before = previous;
+            match self.tokens[before].kind {
+                TokenKind::Punctuation(b')' | b']' | b'}') => {
+                    let Some(open) = matching_bracket_backwards(&self.tokens, before) else {
+                        return false;
+                    };
+                    before = open;
+                }
+                TokenKind::Punctuation(b',') => is_first = false,
+                // In a default value, rather than a name.
+                TokenKind::Punctuation(b'=') if is_first => return false,
+                TokenKind::Punctuation(b'(') => {
+                    return before.checked_sub(1).is_some_and(|function| {
+                        self.tokens[function].is_identifier()
+                            && !is_macro_name(self.text(function))
+                            && !is_keyword(self.text(function).as_bytes())
+                    });
+                }
+                TokenKind::Punctuation(b';' | b'{' | b'[') => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn body_at(&self, offset: usize) -> Option<&Body> {
         self.symbols
             .bodies
@@ -511,6 +564,35 @@ impl<'a> Resolver<'a> {
             }
         }
         Some(type_ref.in_scope(&symbol.container))
+    }
+
+    /// Whether a new local variable in the function at `offset` would clash with
+    /// another or hide a member, which Unreal's builds do not allow.
+    pub fn is_name_taken(&self, document: &Document, offset: usize, name: &str) -> bool {
+        let Some(body) = document.body_at(offset) else {
+            return document
+                .tokens
+                .iter()
+                .any(|token| token.text(&document.source) == name);
+        };
+        let is_in_body = document.tokens.iter().enumerate().any(|(index, token)| {
+            token.start >= body.start
+                && token.end <= body.end
+                && token.text(&document.source) == name
+                && !index.checked_sub(1).is_some_and(|before| {
+                    document.is(before, b'.')
+                        || matches!(
+                            document.tokens[before].kind,
+                            TokenKind::Arrow | TokenKind::PathSeparator
+                        )
+                })
+        });
+        is_in_body
+            || TypeRef::parse(&body.container).is_some_and(|class| {
+                self.members(&class, name, "", 0)
+                    .iter()
+                    .any(|member| member.found.symbol.kind == SymbolKind::Field)
+            })
     }
 
     /// Whether one class is, or derives from, the other.

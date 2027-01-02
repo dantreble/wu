@@ -6,6 +6,7 @@
 
 mod rename;
 mod temporary_files;
+mod tweaks;
 
 use crate::code_index::resolver::{Document, Resolver, Target};
 use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
@@ -15,12 +16,13 @@ use crate::lsp::{offset_at, read_body, write_body};
 use crate::missing_includes::{self, ADD_MODULE_COMMAND, SHORTEST_COMPLETION};
 use crate::missing_modules;
 use crate::modules::Modules;
+use crate::naming::{self, BooleanName};
 use crate::setup::{DATABASE_DIR, DATABASE_FILE, MODULES_FILE, SCOPE_FILE};
 use crate::shared_pch;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -28,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 use temporary_files::TemporaryFiles;
+use tweaks::Tweak;
 use url::Url;
 
 /// How long clangd may take to improve on an answer the index already has. It
@@ -106,6 +109,11 @@ struct Proxy {
     is_index_current: AtomicBool,
     next_request: AtomicU64,
     documents: Mutex<HashMap<String, Arc<String>>>,
+    /// Booleans with the wrong name in the open files that are checked for it, for
+    /// each version that clangd has not reported on yet.
+    booleans: Mutex<HashMap<String, VecDeque<(Option<i64>, Arc<Vec<BooleanName>>)>>>,
+    /// The refactoring that clangd was last asked for.
+    tweak: Mutex<Option<Tweak>>,
     /// Files whose contents the index has not seen.
     changed: Mutex<HashSet<String>>,
     client: Mutex<BufWriter<std::io::Stdout>>,
@@ -168,6 +176,8 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         is_index_current: AtomicBool::new(false),
         next_request: AtomicU64::new(0),
         documents: Mutex::default(),
+        booleans: Mutex::default(),
+        tweak: Mutex::default(),
         changed: Mutex::default(),
         client: Mutex::new(BufWriter::new(std::io::stdout())),
         clangd: Mutex::new(clangd_input),
@@ -223,7 +233,7 @@ impl Proxy {
         write_body(&mut *lock(&self.clangd), body)
     }
 
-    fn from_clangd(&self, body: Vec<u8>) -> Result<()> {
+    fn from_clangd(self: &Arc<Self>, body: Vec<u8>) -> Result<()> {
         if lock(&self.initialize_id).is_some() {
             let mut message: Value = serde_json::from_slice(&body)?;
             if message.get("method").is_none()
@@ -243,6 +253,33 @@ impl Proxy {
                 // Nobody listens once the index has answered instead.
                 sender.send(serde_json::from_slice(&body)?).ok();
                 return Ok(());
+            }
+        }
+        if !lock(&self.booleans).is_empty() || lock(&self.tweak).is_some() {
+            let envelope: Envelope = serde_json::from_slice(&body)?;
+            match envelope.method.as_deref() {
+                Some("textDocument/publishDiagnostics") => {
+                    let mut message: Value = serde_json::from_slice(&body)?;
+                    self.add_naming_diagnostics(&mut message);
+                    return self.send_to_client(&message);
+                }
+                Some("workspace/applyEdit") => {
+                    if let Some(tweak) = lock(&self.tweak).take() {
+                        let mut message: Value = serde_json::from_slice(&body)?;
+                        let proxy = self.clone();
+                        // Naming asks clangd, whose answer this thread has to read.
+                        std::thread::spawn(move || {
+                            if let Some(edit) = message.pointer_mut("/params/edit") {
+                                proxy.correct_tweak(&tweak, edit);
+                            }
+                            if let Err(error) = proxy.send_to_client(&message) {
+                                eprintln!("wu-unreal: refactoring: {error:#}");
+                            }
+                        });
+                        return Ok(());
+                    }
+                }
+                _ => {}
             }
         }
         write_body(&mut *lock(&self.client), &body)
@@ -280,20 +317,30 @@ impl Proxy {
             }
             "workspace/executeCommand" => {
                 let message: Value = serde_json::from_slice(&body)?;
-                if message.pointer("/params/command").and_then(Value::as_str)
-                    != Some(ADD_MODULE_COMMAND)
-                {
+                let command = message
+                    .pointer("/params/command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if command != ADD_MODULE_COMMAND && command != naming::RENAME_COMMAND {
+                    *lock(&self.tweak) = Tweak::requested(&message);
                     return self.send_to_clangd(&body);
                 }
                 let id = envelope.id.context("a request without an id")?;
                 let proxy = self.clone();
                 std::thread::spawn(move || {
-                    let argument = message.pointer("/params/arguments/0");
-                    if let Err(error) = proxy.add_module(argument.unwrap_or(&Value::Null)) {
-                        proxy.show_error(&format!("Could not add the module: {error:#}"));
+                    let argument = message
+                        .pointer("/params/arguments/0")
+                        .unwrap_or(&Value::Null);
+                    if command == ADD_MODULE_COMMAND {
+                        if let Err(error) = proxy.add_module(argument) {
+                            proxy.show_error(&format!("Could not add the module: {error:#}"));
+                        }
+                    } else if let Err(error) = proxy.apply_rename(argument) {
+                        proxy.show_error(&format!("{error:#}"));
                     }
                     if let Err(error) = proxy.respond(&id, json!({ "result": null })) {
-                        eprintln!("wu-unreal: answering {ADD_MODULE_COMMAND}: {error:#}");
+                        eprintln!("wu-unreal: answering {command}: {error:#}");
                     }
                 });
                 Ok(())
@@ -465,6 +512,12 @@ impl Proxy {
         else {
             return;
         };
+        let version = message
+            .pointer("/params/textDocument/version")
+            .and_then(Value::as_i64);
+        let is_checked = method == "textDocument/didOpen"
+            && naming::is_checked(&self.project_dir, &path)
+            || lock(&self.booleans).contains_key(&path);
         let mut documents = lock(&self.documents);
         match method {
             "textDocument/didOpen" => {
@@ -489,9 +542,53 @@ impl Proxy {
             }
             _ => {
                 documents.remove(&path);
+                lock(&self.booleans).remove(&path);
             }
         }
+        let text = documents.get(&path).filter(|_| is_checked).cloned();
+        drop(documents);
+        if let Some(text) = text {
+            let found = Arc::new(naming::misnamed_booleans(&text));
+            lock(&self.booleans)
+                .entry(path.clone())
+                .or_default()
+                .push_back((version, found));
+        }
         lock(&self.changed).insert(path);
+    }
+
+    fn add_naming_diagnostics(&self, message: &mut Value) {
+        let Some(path) = message
+            .pointer("/params/uri")
+            .and_then(Value::as_str)
+            .and_then(path_of)
+        else {
+            return;
+        };
+        let version = message.pointer("/params/version").and_then(Value::as_i64);
+        let found = {
+            let mut booleans = lock(&self.booleans);
+            let Some(versions) = booleans.get_mut(&path) else {
+                return;
+            };
+            // The same version can be reported on again, but not an earlier one.
+            while versions.len() > 1
+                && version.is_none_or(|version| versions[0].0.is_some_and(|known| known < version))
+            {
+                versions.pop_front();
+            }
+            versions
+                .front()
+                .filter(|(known, _)| version.is_none() || *known == version)
+                .map(|(_, found)| found.clone())
+        };
+        if let Some(found) = found
+            && let Some(diagnostics) = message
+                .pointer_mut("/params/diagnostics")
+                .and_then(Value::as_array_mut)
+        {
+            naming::add_diagnostics(diagnostics, &found);
+        }
     }
 
     /// Gives the index the current text of edited files, then runs `query`.
@@ -858,10 +955,93 @@ impl Proxy {
     /// clangd's code actions, and includes for the names it does not know.
     fn code_actions(&self, params: &Value, clangd: &mpsc::Receiver<Value>) -> Option<Value> {
         let mut answer = clangd.recv().ok()?;
+        self.add_naming_fixes(params, &mut answer);
         if let Some(fixes) = self.include_fixes(params) {
             missing_includes::add_quick_fixes(&mut answer, fixes);
         }
         Some(answer)
+    }
+
+    fn add_naming_fixes(&self, params: &Value, answer: &mut Value) {
+        let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+            return;
+        };
+        let reported = params
+            .pointer("/context/diagnostics")
+            .and_then(Value::as_array);
+        let Some(path) = path_of(uri).filter(|_| reported.is_some_and(|all| !all.is_empty()))
+        else {
+            return;
+        };
+        let Some(text) = lock(&self.documents).get(&path).cloned() else {
+            return;
+        };
+        let document = Document::new(path.as_str().into(), text.as_bytes().to_vec());
+        if let Some(actions) = answer.get_mut("result").and_then(Value::as_array_mut) {
+            for action in actions {
+                if action.pointer("/command/command") != Some(&json!(naming::RENAME_COMMAND)) {
+                    continue;
+                }
+                let Some((_, _, offset)) = action
+                    .pointer("/command/arguments/0")
+                    .and_then(|argument| self.position(argument))
+                else {
+                    continue;
+                };
+                if let Some(token) = document.token_at(offset) {
+                    naming::correct_fix(&document, token, action);
+                }
+            }
+        }
+        let wants_fixes = params
+            .pointer("/context/only")
+            .and_then(Value::as_array)
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind == "quickfix"));
+        if !wants_fixes || !lock(&self.booleans).contains_key(&path) {
+            return;
+        }
+        let fixes = naming::misnamed_booleans(&text)
+            .into_iter()
+            .filter(|boolean| {
+                let diagnostic = boolean.diagnostic();
+                reported.into_iter().flatten().any(|reported| {
+                    reported.get("range") == diagnostic.get("range")
+                        && reported.get("message") == diagnostic.get("message")
+                })
+            })
+            .map(|boolean| boolean.fix(uri))
+            .collect();
+        missing_includes::add_quick_fixes(answer, fixes);
+    }
+
+    /// Renames like `textDocument/rename`, for the fix of a name. clangd would
+    /// only change the open files.
+    fn apply_rename(&self, params: &Value) -> Result<()> {
+        let place = self.position(params).and_then(|(path, text, offset)| {
+            let document = Document::new(path.into(), text.as_bytes().to_vec());
+            let token = document.token_at(offset)?;
+            Some((document, token))
+        });
+        let (sender, receiver) = mpsc::channel();
+        if let Some(answer) = self.ask_clangd("textDocument/rename", params.clone()) {
+            sender.send(answer).ok();
+        }
+        let answer = self
+            .rename(params, place, &receiver)
+            .context("clangd did not answer the rename")?;
+        if let Some(message) = answer.pointer("/error/message").and_then(Value::as_str) {
+            anyhow::bail!("{message}");
+        }
+        let edit = answer
+            .get("result")
+            .filter(|edit| edit.is_object())
+            .context("there is nothing to rename")?;
+        let applied = self.ask_client("workspace/applyEdit", json!({ "edit": edit }))?;
+        anyhow::ensure!(
+            applied.pointer("/result/applied") == Some(&json!(true)),
+            "wu did not apply the rename"
+        );
+        Ok(())
     }
 
     fn include_fixes(&self, params: &Value) -> Option<Vec<Value>> {

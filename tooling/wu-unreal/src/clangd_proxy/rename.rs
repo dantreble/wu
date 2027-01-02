@@ -29,6 +29,9 @@ pub enum Uses {
 /// `is_private` says that clangd found the declaration in the same `.cpp` file.
 pub fn uses(index: &CodeIndex, document: &Document, token: usize, is_private: bool) -> Uses {
     let name = document.name(token);
+    if document.is_declared_parameter(token) {
+        return Uses::OnlyHere;
+    }
     let resolver = Resolver::new(index);
     let target = match resolver.resolve(document, token) {
         Some(Target::Local(_)) => return Uses::OnlyHere,
@@ -269,5 +272,25 @@ mod tests {
         assert_eq!(changes[0]["textDocument"]["version"], 4);
         assert_eq!(starts(&changes[0]["edits"]), [(1, 2), (7, 0)]);
         assert_eq!(starts(&changes[1]["edits"]), [(3, 6)]);
+    }
+
+    #[test]
+    fn recognizes_parameters_of_declarations() {
+        let source = "class AFoo { int Size = Other; \
+            void Go(const FBar& First, TArray<int> Second = Make(Third), int Fourth = Two * Fifth) const; \
+            void Stop(const Sixth); UPROPERTY(Seventh Eighth) int Ninth; }; \
+            void AFoo::Go(int Tenth) { Use(int Eleventh); }";
+        let document = Document::new("/File.h".into(), source.into());
+        let found: Vec<_> = [
+            "Size", "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Eighth", "Ninth",
+            "Tenth", "Eleventh",
+        ]
+        .into_iter()
+        .filter(|name| {
+            let token = document.token_at(source.find(name).unwrap()).unwrap();
+            document.is_declared_parameter(token)
+        })
+        .collect();
+        assert_eq!(found, ["First", "Second", "Fourth"]);
     }
 }
