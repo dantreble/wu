@@ -2,8 +2,8 @@
 //! type, such as `ItElementType` or `TBox<double>`, which often means nothing
 //! where the variable is.
 
-use super::Proxy;
 use super::tweaks::{edit, position_at, range_of};
+use super::{Proxy, path_of};
 use crate::code_index::resolver::{Document, Resolver, TypeScope};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -128,12 +128,17 @@ impl Proxy {
         printed: &str,
     ) -> Option<String> {
         let document = Document::new(path.into(), text.as_bytes().to_vec());
-        let usable = |type_name: &str| {
+        let definitions = place
+            .name
+            .map(|name| self.type_definitions(uri, text, name))
+            .unwrap_or_default();
+        let usable = |type_name: &str, definitions: &[(String, u32)]| {
             let offset = place.auto.start;
-            self.with_usable_names(&document, offset, &with_unreal_names(type_name))
+            let type_name = with_unreal_names(type_name);
+            self.with_usable_names(&document, offset, &type_name, definitions)
         };
         let printed = printed.trim_end_matches(['&', ' ']);
-        if let Some(type_name) = usable(printed) {
+        if let Some(type_name) = usable(printed, &definitions) {
             return Some(type_name);
         }
         if matches!(printed, "TIterator" | "TConstIterator")
@@ -150,14 +155,14 @@ impl Proxy {
                     container => container,
                 };
                 let container = container.strip_prefix("const ").unwrap_or(container);
-                if let Some(container) = usable(container) {
+                if let Some(container) = usable(container, &[]) {
                     return Some(format!("{container}::{printed}"));
                 }
             }
         }
         // The type without the names that stand for it.
         let (_, canonical) = self.hovered_type(uri, text, place.name?)?;
-        usable(&place.type_of_auto(&canonical?))
+        usable(&place.type_of_auto(&canonical?), &definitions)
     }
 
     /// The type of what is at `offset`, and the type behind its name.
@@ -177,6 +182,29 @@ impl Proxy {
         parse_hover(answer.pointer("/result/contents/value")?.as_str()?)
     }
 
+    /// The files and lines that define the type of the variable at `offset`.
+    fn type_definitions(&self, uri: &str, text: &str, offset: usize) -> Vec<(String, u32)> {
+        let answer = self.ask_clangd(
+            "textDocument/typeDefinition",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": position_at(text, offset),
+            }),
+        );
+        let locations = answer
+            .as_ref()
+            .and_then(|answer| answer.get("result")?.as_array());
+        locations
+            .into_iter()
+            .flatten()
+            .filter_map(|location| {
+                let path = path_of(location.get("uri")?.as_str()?)?;
+                let line = location.pointer("/range/start/line")?.as_u64()?;
+                Some((path, line as u32))
+            })
+            .collect()
+    }
+
     /// Puts the namespace or class before names that need it at `offset`. `None`
     /// when a name can't be used there.
     fn with_usable_names(
@@ -184,6 +212,7 @@ impl Proxy {
         document: &Document,
         offset: usize,
         type_name: &str,
+        definitions: &[(String, u32)],
     ) -> Option<String> {
         let names = unqualified_names(type_name);
         if names
@@ -201,7 +230,12 @@ impl Proxy {
                     names
                         .iter()
                         .map(|range| {
-                            resolver.scope_of_type(document, offset, &type_name[range.clone()])
+                            resolver.scope_of_type(
+                                document,
+                                offset,
+                                &type_name[range.clone()],
+                                definitions,
+                            )
                         })
                         .collect::<Vec<_>>()
                 })

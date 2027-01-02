@@ -8,7 +8,7 @@ use super::scanner::{
     matching_bracket_backwards, scan, split_arguments, tokenize, type_text,
 };
 use super::shaders::Scope;
-use super::{CodeIndex, Found};
+use super::{CodeIndex, Found, file_key};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -605,11 +605,26 @@ impl<'a> Resolver<'a> {
     }
 
     /// Whether the code at `offset` can name a type without its namespace or class.
-    pub fn scope_of_type(&self, document: &Document, offset: usize, name: &str) -> TypeScope {
+    /// `definitions` are the files and lines that clangd names for the type,
+    /// if it does.
+    pub fn scope_of_type(
+        &self,
+        document: &Document,
+        offset: usize,
+        name: &str,
+        definitions: &[(String, u32)],
+    ) -> TypeScope {
         let found = self.symbols_named(name);
-        let mut containers: Vec<&str> = found
-            .iter()
-            .filter(|found| found.symbol.kind.is_type())
+        let types = || found.iter().filter(|found| found.symbol.kind.is_type());
+        let is_definition = |found: &&Found| {
+            let key = file_key(&found.path);
+            definitions
+                .iter()
+                .any(|(path, line)| *line == found.symbol.line && file_key(path) == key)
+        };
+        let is_certain = types().any(|found| is_definition(&found));
+        let mut containers: Vec<&str> = types()
+            .filter(|found| !is_certain || is_definition(found))
             .map(|found| found.symbol.container.as_str())
             .collect();
         containers.sort_unstable();
@@ -617,25 +632,35 @@ impl<'a> Resolver<'a> {
         let enclosing = document
             .body_at(offset)
             .map_or("", |body| body.container.as_str());
-        // Names that the index doesn't know can come from macros.
-        let is_visible = containers.is_empty()
-            || containers.iter().any(|container| {
-                container.is_empty()
-                    || enclosing == *container
-                    || enclosing
-                        .strip_prefix(container)
-                        .is_some_and(|rest| rest.starts_with("::"))
-                    || !enclosing.is_empty() && self.derives_from(enclosing, container, "", 0)
-            });
-        if is_visible {
-            return TypeScope::Visible;
-        }
+        let is_visible = containers.iter().any(|container| {
+            container.is_empty()
+                || enclosing == *container
+                || enclosing
+                    .strip_prefix(container)
+                    .is_some_and(|rest| rest.starts_with("::"))
+                || !enclosing.is_empty() && self.derives_from(enclosing, container, "", 0)
+        });
         match containers.as_slice() {
-            [container] if !self.is_template(container) => {
-                TypeScope::Inside((*container).to_string())
+            _ if is_visible => TypeScope::Visible,
+            // The index doesn't know types that macros name, such as `TSet`, and only
+            // finds others with the same name.
+            [container] if is_certain || self.is_class(container) => {
+                if self.is_template(container) {
+                    TypeScope::Unclear
+                } else {
+                    TypeScope::Inside((*container).to_string())
+                }
             }
-            _ => TypeScope::Unclear,
+            _ if is_certain => TypeScope::Unclear,
+            _ => TypeScope::Visible,
         }
+    }
+
+    fn is_class(&self, name: &str) -> bool {
+        self.symbols_named(short_name(name)).iter().any(|found| {
+            found.symbol.kind.is_record()
+                && join(&found.symbol.container, &found.symbol.name) == name
+        })
     }
 
     fn is_template(&self, name: &str) -> bool {
