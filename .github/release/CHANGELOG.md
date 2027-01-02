@@ -10,6 +10,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine, and adds the parent's module to `Build.cs`.
 - Clear false errors in Unreal classes that are new or moved to another line by generating their headers again, and add `unreal: refresh project` to do so by hand.
 - Warn about C++ names that break Unreal's naming conventions, with a fix that renames them, and name extracted variables after their expression.
+- Write Unreal's own names, such as `FBox`, when replacing `auto` with the deduced type in C++.
 - Index new Unreal projects and their engine in about a minute, without compiling every file.
 - Fix false errors in Unreal game and plugin code that relies on the precompiled header.
 - Load Unreal C++ files several times faster and use less memory on Windows when the helper is installed with its own clangd.

@@ -178,12 +178,18 @@ impl Proxy {
                 TweakKind::ExtractFunction => {
                     replace_name(edits, EXTRACTED_FUNCTION, "Extracted");
                 }
-                TweakKind::ExpandDeducedType if !has_format_file => {
+                TweakKind::ExpandDeducedType => {
+                    if let Some(edits) = edits.as_array_mut() {
+                        self.correct_deduced_type(&tweak.uri, &path, &text, edits, has_format_file);
+                    }
+                    if has_format_file {
+                        continue;
+                    }
                     for edit in edits.as_array_mut().into_iter().flatten() {
                         put_pointers_by_type(&text, edit);
                     }
                 }
-                TweakKind::ExpandDeducedType | TweakKind::Other => {}
+                TweakKind::Other => {}
             }
             if !has_format_file && let Some(edits) = edits.as_array_mut() {
                 keep_formatting(&text, edits);
@@ -379,7 +385,7 @@ fn find_word(text: &str, word: &str) -> Option<usize> {
         })
 }
 
-fn range_of(text: &str, edit: &Value) -> Option<std::ops::Range<usize>> {
+pub(super) fn range_of(text: &str, edit: &Value) -> Option<std::ops::Range<usize>> {
     let offset = |end: &str| {
         let line = edit.pointer(&format!("/range/{end}/line"))?.as_u64()?;
         let character = edit.pointer(&format!("/range/{end}/character"))?.as_u64()?;
@@ -389,7 +395,7 @@ fn range_of(text: &str, edit: &Value) -> Option<std::ops::Range<usize>> {
     (range.start <= range.end).then_some(range)
 }
 
-fn position_at(text: &str, offset: usize) -> Value {
+pub(super) fn position_at(text: &str, offset: usize) -> Value {
     let before = &text[..offset];
     let line_start = before.rfind('\n').map_or(0, |end| end + 1);
     json!({
@@ -398,7 +404,7 @@ fn position_at(text: &str, offset: usize) -> Value {
     })
 }
 
-fn edit(text: &str, range: std::ops::Range<usize>, new_text: &str) -> Value {
+pub(super) fn edit(text: &str, range: std::ops::Range<usize>, new_text: &str) -> Value {
     json!({
         "range": {
             "start": position_at(text, range.start),

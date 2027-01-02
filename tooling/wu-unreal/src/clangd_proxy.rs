@@ -4,6 +4,7 @@
 //! Questions about the rest of the code are answered from wu's own index, so
 //! nothing waits for clangd to compile the engine.
 
+mod deduced_type;
 mod rename;
 mod temporary_files;
 mod tweaks;

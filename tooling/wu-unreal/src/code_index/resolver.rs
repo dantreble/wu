@@ -374,6 +374,15 @@ pub enum Target {
     Symbols(Vec<Found>),
 }
 
+/// Where a type is declared, seen from some place in a file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TypeScope {
+    Visible,
+    /// Only usable with this namespace or class before it.
+    Inside(String),
+    Unclear,
+}
+
 pub struct Resolver<'a> {
     index: &'a CodeIndex,
     scope: Option<Scope<'a>>,
@@ -593,6 +602,48 @@ impl<'a> Resolver<'a> {
                     .iter()
                     .any(|member| member.found.symbol.kind == SymbolKind::Field)
             })
+    }
+
+    /// Whether the code at `offset` can name a type without its namespace or class.
+    pub fn scope_of_type(&self, document: &Document, offset: usize, name: &str) -> TypeScope {
+        let found = self.symbols_named(name);
+        let mut containers: Vec<&str> = found
+            .iter()
+            .filter(|found| found.symbol.kind.is_type())
+            .map(|found| found.symbol.container.as_str())
+            .collect();
+        containers.sort_unstable();
+        containers.dedup();
+        let enclosing = document
+            .body_at(offset)
+            .map_or("", |body| body.container.as_str());
+        // Names that the index doesn't know can come from macros.
+        let is_visible = containers.is_empty()
+            || containers.iter().any(|container| {
+                container.is_empty()
+                    || enclosing == *container
+                    || enclosing
+                        .strip_prefix(container)
+                        .is_some_and(|rest| rest.starts_with("::"))
+                    || !enclosing.is_empty() && self.derives_from(enclosing, container, "", 0)
+            });
+        if is_visible {
+            return TypeScope::Visible;
+        }
+        match containers.as_slice() {
+            [container] if !self.is_template(container) => {
+                TypeScope::Inside((*container).to_string())
+            }
+            _ => TypeScope::Unclear,
+        }
+    }
+
+    fn is_template(&self, name: &str) -> bool {
+        self.symbols_named(short_name(name)).iter().any(|found| {
+            found.symbol.kind.is_record()
+                && join(&found.symbol.container, &found.symbol.name) == name
+                && found.symbol.type_name.starts_with('<')
+        })
     }
 
     /// Whether one class is, or derives from, the other.

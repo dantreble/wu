@@ -951,6 +951,7 @@ fn reference(document: &Document, token: usize, is_certain: bool) -> Option<Refe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code_index::resolver::{Resolver, TypeScope};
 
     const HEADER: &str = "
         class UWeapon : public UObject {
@@ -1050,6 +1051,37 @@ mod tests {
         // Its base is not indexed, so there is nothing to find.
         assert!(definition(&index, directory.path(), "Super::|Tick").is_empty());
         assert!(index.symbols_named("UHidden").is_empty());
+    }
+
+    #[test]
+    fn knows_where_a_type_needs_its_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = "namespace Chaos { struct FOnly {}; struct FBoth {}; }\n\
+                      struct FBoth {};\n\
+                      class AFoo { enum class EState { On }; struct FTwice {}; };\n\
+                      class ABar : public AFoo { void F(); };\n\
+                      struct FOther { struct FTwice {}; };\n\
+                      template<typename T> struct TSet { struct FItem {}; };\n\
+                      void Free() { int Here; }\n\
+                      void ABar::F() { int There; }\n";
+        let path = directory.path().join("Source/Scope.cpp");
+        let mut index = fixture(directory.path());
+        fs::write(&path, source).unwrap();
+        refresh(&mut index.indexes[0]);
+        let resolver = Resolver::new(&index);
+        let document = Document::new(normalize(&path).into(), source.as_bytes().to_vec());
+        let scope = |place: &str, name: &str| {
+            resolver.scope_of_type(&document, source.find(place).unwrap(), name)
+        };
+        let inside = |container: &str| TypeScope::Inside(container.to_string());
+        assert_eq!(scope("Here", "FOnly"), inside("Chaos"));
+        assert_eq!(scope("Here", "FBoth"), TypeScope::Visible);
+        assert_eq!(scope("Here", "FUnknown"), TypeScope::Visible);
+        assert_eq!(scope("Here", "EState"), inside("AFoo"));
+        assert_eq!(scope("There", "EState"), TypeScope::Visible);
+        assert_eq!(scope("Here", "FTwice"), TypeScope::Unclear);
+        assert_eq!(scope("There", "FTwice"), TypeScope::Visible);
+        assert_eq!(scope("Here", "FItem"), TypeScope::Unclear);
     }
 
     #[test]

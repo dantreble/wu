@@ -376,6 +376,10 @@ Extracting an expression to a variable names it after the expression, as in
 names that would hide a member. An extracted function is called `Extracted`.
 clangd's refactorings otherwise format the lines around a change in LLVM's style. They
 leave those lines alone now, unless the project has a `.clang-format`.
+
+"Replace with deduced type" writes the names that Unreal code uses, such as `FBox`,
+`TPair<FName, int32>` and `TMap<FName, int32>::TIterator`. It keeps `auto` and says why
+for lambdas, and for types that have no usable name there.
 The names of variables, and the check of booleans, need wu's own index
 (`--indexer wu`, the default).
 
