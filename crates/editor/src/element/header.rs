@@ -36,6 +36,7 @@ use crate::{
     GutterDimensions, JumpData, MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, OpenExcerpts, Point, RowExt,
     SelectionEffects, StickyHeaderExcerpt, ToPoint, ToggleFold, ToggleFoldAll,
     display_map::ToDisplayPoint,
+    lsp_ext,
     scroll::{Autoscroll, ScrollOffset, ScrollPixelOffset},
 };
 
@@ -684,7 +685,14 @@ pub(crate) fn render_buffer_header(
     let can_open_excerpts = file.is_none_or(|file| file.can_open());
     let path_style = file.map(|file| file.path_style(cx));
     let relative_path = buffer.resolve_file_path(include_root, cx);
-    let (parent_path, filename) = if let Some(path) = &relative_path {
+    let blueprint = relative_path
+        .as_deref()
+        .and_then(lsp_ext::blueprint_content_path);
+    let (parent_path, filename) = if let Some(blueprint) = &blueprint {
+        // Written as Unreal does, whatever the platform's separator.
+        let (dir, name) = blueprint.split_at(blueprint.rfind('/').map_or(0, |ix| ix + 1));
+        (Some(dir.to_owned()), Some(name.to_owned()))
+    } else if let Some(path) = &relative_path {
         if let Some(path_style) = path_style {
             let (dir, file_name) = path_style.split(path);
             (dir.map(|dir| dir.to_owned()), Some(file_name.to_owned()))

@@ -309,7 +309,9 @@ save it, and restart the Unreal Editor to load it.
 `UFUNCTION` or `UPROPERTY` also lists the Blueprints that use it: child classes,
 calls, events, property reads and writes, event dispatchers and changed
 defaults. Selecting one opens it in Unreal at the graph node, starting Unreal if
-it is not running. Opening needs the plugin (install step 4) and a Wu built from
+it is not running. The results show where the Blueprint is in Unreal's Content
+folder, such as `Content/Doors/`, or `MyPlugin/Content/` for a plugin. Opening
+needs the plugin (install step 4) and a Wu built from
 this fork; in other builds the result opens as text.
 
 wu-unreal reads the saved assets itself, so Unreal does not have to run. It keeps
