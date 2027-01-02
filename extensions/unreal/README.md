@@ -347,6 +347,26 @@ and how long reading them takes.
 **Generated code**: Find All References leaves out the `*.gen.cpp` and
 `*.generated.h` files that Unreal writes to `Intermediate`.
 
+**Naming conventions**: names that do not follow Unreal's conventions get a warning:
+names that start in lower case, booleans without `b`, enums without `E`, and classes and
+structs without a prefix. The quick fix renames them everywhere in the project, and
+offers a redirect for a `UPROPERTY`.
+
+- The task `UE: Turn off naming warnings`, or `wu-unreal setup --naming-warnings off`,
+  turns them off for the project, and later setups keep that.
+- Single letters such as `i`, code in `ThirdParty` folders and names made by macros are
+  accepted. `// NOLINT` accepts the names on one line.
+- A prefix is only checked for being there: `FDoor` for an actor is left to
+  UnrealHeaderTool. Booleans declared with `auto` or after a comma are not checked.
+- If the project's `.clang-tidy` has its own `readability-identifier-naming` rules, they
+  are used instead. Booleans are then not checked.
+
+Extracting an expression to a variable names it after the expression, as in
+`ActorLocation` for `GetActorLocation()` and `bIsHidden` for `IsHidden()`, and avoids
+names that would hide a member. An extracted function is called `Extracted`.
+The names of variables, and the check of booleans, need wu's own index
+(`--indexer wu`, the default).
+
 **New classes** (`unreal: new class`, or **New Unreal Class…** on a folder in the
 project panel): pick a parent under Common Parents or search every Unreal class
 your project can derive from under All Parents, then enter a name without its

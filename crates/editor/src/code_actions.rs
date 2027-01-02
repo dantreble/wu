@@ -260,11 +260,22 @@ impl Editor {
                     return Some(Task::ready(Ok(())));
                 }
 
+                let renamed = lsp_ext::renamed_by_action(&action, buffer.read(cx));
                 let apply_code_action =
                     provider.apply_code_action(buffer, action, true, window, cx);
                 let workspace = workspace.downgrade();
                 Some(cx.spawn_in(window, async move |editor, cx| {
                     let project_transaction = apply_code_action.await?;
+                    let redirect_offer = renamed.map(|(old_name, new_name)| {
+                        lsp_ext::offer_property_redirect(
+                            editor.clone(),
+                            workspace.clone(),
+                            &old_name,
+                            &new_name,
+                            &project_transaction,
+                            cx,
+                        )
+                    });
                     Self::open_project_transaction(
                         &editor,
                         workspace,
@@ -272,7 +283,12 @@ impl Editor {
                         title,
                         cx,
                     )
-                    .await
+                    .await?;
+                    if let Some(redirect_offer) = redirect_offer {
+                        // The rename is done, whatever becomes of the redirect.
+                        redirect_offer.await.log_err();
+                    }
+                    Ok(())
                 }))
             }
             CodeActionsItem::DebugScenario(scenario) => {

@@ -14,6 +14,7 @@ covers using it.
 | Blueprint usages: search and cache, C++ symbols, results | `blueprint_files.rs`, `cpp_symbols.rs`, `blueprint_results.rs` in `tooling/wu-unreal/src` |
 | Redirects for renamed properties | `property_redirects.rs` in `tooling/wu-unreal/src`, offered by `offer_property_redirect` in `crates/editor/src/lsp_ext.rs` |
 | Opening a usage from Wu's results | `open_blueprint_usage` in `crates/editor/src/lsp_ext.rs`, then `WuBlueprintOpener.cpp` in the plugin |
+| Naming conventions: clang-tidy's rules, booleans, names for extracted variables | `naming.rs`, `clangd_proxy/extraction.rs` in `tooling/wu-unreal/src`; redirect after the quick fix in `renamed_by_action`, `crates/editor/src/lsp_ext.rs` |
 | New Unreal Class dialog; its files and class list come from the helper's `new-class` command | `crates/unreal_ui`, `tooling/wu-unreal/src/new_class.rs` |
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
 | Our own clangd: patches, building, what to ship | `tooling/clangd` |
@@ -107,6 +108,11 @@ this work.
   module is a command: `clangd_proxy.rs` writes `Build.cs` to disk, then asks wu to
   add the include. Editing `Build.cs` through wu would leave it unsaved, and no
   language server is told what unsaved C# files hold.
+- **clang-tidy can only require `b` for booleans together with Hungarian prefixes for
+  every other type**, so `naming.rs` finds them in the text, and `clangd_proxy.rs` adds
+  them to clangd's diagnostics for the same version of the file.
+- **clang-tidy anchors `IgnoredRegexp` without brackets**: `a|b` needs its own, or it
+  accepts anything that ends in `b`.
 - **clangd rereads its compile database at most every 5 seconds**, so a refresh
   waits that long before telling clangd to compile the open files again.
 - **Windows cannot replace a mapped file.** Each saved index gets a new name, and

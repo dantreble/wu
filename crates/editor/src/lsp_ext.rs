@@ -9,10 +9,10 @@ use futures::TryFutureExt;
 use gpui::{App, AppContext as _, AsyncWindowContext, Context, Entity, Task, WeakEntity, Window};
 use gpui::{AsyncApp, FutureExt};
 use i18n::t;
-use language::Buffer;
-use language::Language;
+use language::{Bias, Buffer, Language, PointUtf16, Unclipped};
 use lsp::LanguageServerId;
 use lsp::LanguageServerName;
+use project::CodeAction;
 use project::LanguageServerToQuery;
 use project::LocationLink;
 use project::Project;
@@ -103,6 +103,24 @@ struct PropertyRedirect {
     config_path: PathBuf,
     /// Where earlier redirects to the old name may be, besides `config_path`.
     project_config_path: Option<PathBuf>,
+}
+
+/// The old and new name, for a quick fix of clangd's that renames a symbol.
+pub(crate) fn renamed_by_action(action: &CodeAction, buffer: &Buffer) -> Option<(String, String)> {
+    let command = action.lsp_action.command()?;
+    if command.command != "clangd.applyRename" {
+        return None;
+    }
+    let argument = command.arguments.as_ref()?.first()?;
+    let position = lsp::Position::deserialize(argument.get("position")?).log_err()?;
+    let new_name = argument.get("newName")?.as_str()?.to_string();
+    let snapshot = buffer.snapshot();
+    let position = snapshot.clip_point_utf16(
+        Unclipped(PointUtf16::new(position.line, position.character)),
+        Bias::Left,
+    );
+    let (range, _) = snapshot.surrounding_word(position, None);
+    Some((snapshot.text_for_range(range).collect(), new_name))
 }
 
 /// Offers to add a redirect to the project's config if a rename changed a
