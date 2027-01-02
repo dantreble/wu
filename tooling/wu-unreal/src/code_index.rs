@@ -1083,11 +1083,11 @@ mod tests {
         assert_eq!(scope_of_line("FBoth", 2), TypeScope::Visible);
         assert_eq!(scope("Here", "FBoth"), TypeScope::Visible);
         assert_eq!(scope("Here", "FUnknown"), TypeScope::Visible);
-        assert_eq!(scope("Here", "EState"), inside("AFoo"));
+        assert_eq!(scope_of_line("EState", 3), inside("AFoo"));
         assert_eq!(scope("There", "EState"), TypeScope::Visible);
         assert_eq!(scope_of_line("FTwice", 3), inside("AFoo"));
         assert_eq!(scope("There", "FTwice"), TypeScope::Visible);
-        assert_eq!(scope("Here", "FItem"), TypeScope::Unclear);
+        assert_eq!(scope_of_line("FItem", 6), TypeScope::Unclear);
         // The engine's own `TSet` gets its name from a macro.
         assert_eq!(scope_of_line("TSet", 20), TypeScope::Visible);
     }

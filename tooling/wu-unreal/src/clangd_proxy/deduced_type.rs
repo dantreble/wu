@@ -94,7 +94,8 @@ impl Proxy {
         }) else {
             return;
         };
-        if printed.contains("(lambda") {
+        // clangd wraps and spaces out `(lambda at Door.cpp:5:3)`.
+        if printed.replace(' ', "").contains("(lambda") {
             self.warn("This is a lambda, and the type of a lambda has no name.");
             edits.clear();
             return;
@@ -162,7 +163,8 @@ impl Proxy {
         }
         // The type without the names that stand for it.
         let (_, canonical) = self.hovered_type(uri, text, place.name?)?;
-        usable(&place.type_of_auto(&canonical?), &definitions)
+        let canonical = with_unreal_numbers(&place.type_of_auto(&canonical?));
+        usable(&canonical, &definitions)
     }
 
     /// The type of what is at `offset`, and the type behind its name.
@@ -407,6 +409,10 @@ fn with_unreal_names(type_name: &str) -> String {
             .find(|character| !is_name_character(character) && character != ':')
             .unwrap_or(rest.len());
         let (path, after) = rest.split_at(end);
+        if matches!(path, "class" | "struct" | "union" | "enum") && after.starts_with(' ') {
+            rest = after.trim_start();
+            continue;
+        }
         match template_arguments(after) {
             Some((arguments, after)) => {
                 let arguments = arguments.into_iter().map(with_unreal_names).collect();
@@ -460,17 +466,12 @@ fn template_arguments(text: &str) -> Option<(Vec<&str>, &str)> {
 fn template(path: &str, mut arguments: Vec<String>) -> String {
     let path = path.trim_start_matches("::");
     let name = path.strip_prefix("UE::Math::").unwrap_or(path);
-    let list = arguments
-        .iter()
-        .map(|argument| match argument.as_str() {
-            "int" => "int32",
-            "long long" => "int64",
-            "unsigned int" => "uint32",
-            "unsigned long long" => "uint64",
-            other => other,
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    if !path.starts_with("std::") {
+        for argument in &mut arguments {
+            *argument = with_unreal_numbers(argument);
+        }
+    }
+    let list = arguments.join(", ");
     if let Some((_, _, alias)) = MATH_TYPES
         .iter()
         .find(|(template, arguments, _)| *template == name && *arguments == list)
@@ -517,6 +518,24 @@ fn template(path: &str, mut arguments: Vec<String>) -> String {
     format!("{path}<{}>", arguments.join(", "))
 }
 
+/// `int32` for the `int` that it stands for.
+fn with_unreal_numbers(type_name: &str) -> String {
+    let start = type_name.len() - type_name.trim_start_matches("const ").len();
+    let end = type_name.find(['*', '&']).unwrap_or(type_name.len());
+    let number = match type_name.get(start..end).unwrap_or_default() {
+        "signed char" => "int8",
+        "short" => "int16",
+        "int" => "int32",
+        "long long" => "int64",
+        "unsigned char" => "uint8",
+        "unsigned short" => "uint16",
+        "unsigned int" => "uint32",
+        "unsigned long long" => "uint64",
+        _ => return type_name.to_string(),
+    };
+    format!("{}{number}{}", &type_name[..start], &type_name[end..])
+}
+
 /// Whether the last argument is what Unreal's template has as its default.
 fn is_default(path: &str, arguments: &[String]) -> bool {
     let Some(last) = arguments.last().map(String::as_str) else {
@@ -543,7 +562,7 @@ fn is_default(path: &str, arguments: &[String]) -> bool {
     }
 }
 
-/// The first name of each path in `type_name`.
+/// The names in `type_name` without a namespace or class before or after them.
 fn unqualified_names(type_name: &str) -> Vec<std::ops::Range<usize>> {
     let mut names = Vec::new();
     let mut offset = 0;
@@ -578,6 +597,7 @@ fn unqualified_names(type_name: &str) -> Vec<std::ops::Range<usize>> {
         if !is_keyword
             && !character.is_ascii_digit()
             && !type_name[..range.start].ends_with("::")
+            && !type_name[range.end..].starts_with("::")
             && !type_name[..range.start].ends_with('\\')
         {
             names.push(range);
@@ -598,7 +618,7 @@ mod tests {
             ("UE::Math::TIntVector3<int32>", "FIntVector"),
             ("Chaos::TBox<double>", "Chaos::TBox<double>"),
             ("TBox<double, 3>", "TBox<double, 3>"),
-            ("TTuple<AActor *, int>", "TPair<AActor*, int>"),
+            ("TTuple<AActor *, int>", "TPair<AActor*, int32>"),
             (
                 "TMap<UE::Math::TIntPoint<int>, TArray<UE::Math::TVector<double>, \
                  TSizedDefaultAllocator<32>>, FDefaultSetAllocator, \
@@ -608,8 +628,11 @@ mod tests {
             ),
             (
                 "TArray<int, TInlineAllocator<4>>",
-                "TArray<int, TInlineAllocator<4>>",
+                "TArray<int32, TInlineAllocator<4>>",
             ),
+            ("const class UEdGraph *", "const UEdGraph*"),
+            ("TArray<const unsigned char *>", "TArray<const uint8*>"),
+            ("std::vector<int>", "std::vector<int>"),
             (
                 "TSharedPtr<SGraphPanel, (ESPMode)'\\x01'>",
                 "TSharedPtr<SGraphPanel>",
@@ -643,7 +666,7 @@ mod tests {
             .into_iter()
             .map(|range| &type_name[range])
             .collect();
-        assert_eq!(names, ["TMap", "EState", "UE"]);
+        assert_eq!(names, ["TMap", "EState"]);
     }
 
     #[test]

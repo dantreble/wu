@@ -642,25 +642,14 @@ impl<'a> Resolver<'a> {
         });
         match containers.as_slice() {
             _ if is_visible => TypeScope::Visible,
-            // The index doesn't know types that macros name, such as `TSet`, and only
-            // finds others with the same name.
-            [container] if is_certain || self.is_class(container) => {
-                if self.is_template(container) {
-                    TypeScope::Unclear
-                } else {
-                    TypeScope::Inside((*container).to_string())
-                }
+            // The index doesn't know types that macros name, such as `TSet` and
+            // `FString`, and only finds others with the same name.
+            _ if !is_certain => TypeScope::Visible,
+            [container] if !self.is_template(container) => {
+                TypeScope::Inside((*container).to_string())
             }
-            _ if is_certain => TypeScope::Unclear,
-            _ => TypeScope::Visible,
+            _ => TypeScope::Unclear,
         }
-    }
-
-    fn is_class(&self, name: &str) -> bool {
-        self.symbols_named(short_name(name)).iter().any(|found| {
-            found.symbol.kind.is_record()
-                && join(&found.symbol.container, &found.symbol.name) == name
-        })
     }
 
     fn is_template(&self, name: &str) -> bool {
