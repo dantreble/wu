@@ -3389,6 +3389,50 @@ async fn test_disk_based_diagnostics_progress(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_reloaded_extension_restarts_its_server(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.rs": "" })).await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let adapter = || FakeLspAdapter {
+        name: "extension-server",
+        ..FakeLspAdapter::default()
+    };
+    let name = LanguageServerName::new_static("extension-server");
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", adapter());
+
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    // What an extension host does when it reloads an extension.
+    language_registry.remove_lsp_adapter(&"Rust".into(), &name);
+    project
+        .read_with(cx, |project, _| project.lsp_store())
+        .update(cx, |lsp_store, cx| {
+            lsp_store.stop_removed_language_server(name.clone(), cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let mut reloaded_servers = language_registry.register_fake_lsp("Rust", adapter());
+    cx.executor().run_until_parked();
+
+    assert!(
+        reloaded_servers.try_recv().is_ok(),
+        "the server did not start again"
+    );
+}
+
+#[gpui::test]
 async fn test_restarting_server_with_diagnostics_running(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
