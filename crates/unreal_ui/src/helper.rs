@@ -37,6 +37,7 @@ pub struct Parent {
     pub base: SharedString,
     pub module: SharedString,
     pub include: SharedString,
+    pub header: SharedString,
     pub description: SharedString,
     pub in_project: bool,
     pub is_exported: bool,
@@ -63,6 +64,7 @@ pub struct Plan {
     pub class_name: SharedString,
     pub header: SharedString,
     pub source: SharedString,
+    pub changes: Vec<SharedString>,
     pub warnings: Vec<SharedString>,
 }
 
@@ -100,6 +102,7 @@ pub enum Message {
     Created {
         id: u64,
         files: Vec<CreatedFile>,
+        problem: Option<SharedString>,
     },
     Rejected {
         id: u64,

@@ -385,8 +385,18 @@ your project can derive from under All Parents, then enter a name without its
 prefix. The files come from the engine's own class templates and go where the
 Unreal Editor would put them: a header in `Public` has its source in the same
 folder under `Private`. The dialog starts in the folder you clicked, or the
-active file's. It shows both paths, and warns when the parent's module is not in
-your `Build.cs`.
+active file's. It shows both paths. When the parent's module is missing from
+`Build.cs`, **Create** adds it, and enables its plugin if needed; the dialog says so
+first.
+
+A new class shows errors until Unreal generates its `.generated.h`, and an existing
+one when its `UCLASS` or `GENERATED_BODY` moves to another line. On Windows and
+Unreal 5.2 or later this takes some ten seconds, and wu starts it by itself: from the
+dialog, and when clangd reports such an error in a saved file. Only Unreal's header
+tool runs, so your next build does no extra work. The status bar shows **Refreshing
+the Unreal project** meanwhile. `unreal: refresh project` does the same by hand. Both
+need wu's own indexer; with `--indexer clangd`, build the project and then save a C++
+file.
 
 All Parents reads wu's own index, whichever indexer the project uses, so the
 first use on an engine that has none takes a minute or more. Close the dialog if

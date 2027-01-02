@@ -33,6 +33,8 @@ pub struct SetupOptions {
     pub platform: Platform,
     /// Regenerate compile_commands.json even if it looks up to date.
     pub force_compile_database: bool,
+    /// Bring Unreal's generated headers up to date first, and say when they are.
+    pub refresh_sources: bool,
     pub skip_compile_database: bool,
     /// Which translation units go into the compile database clangd indexes.
     pub index_scope: IndexScope,
@@ -70,6 +72,8 @@ pub(crate) const DATABASE_DIR: &str = ".wu/compile-database";
 pub(crate) const DATABASE_FILE: &str = "compile_commands.json";
 pub(crate) const MODULES_FILE: &str = "modules.json";
 pub(crate) const SCOPE_FILE: &str = "scope";
+/// What a refresh prints once Unreal's generated headers are up to date.
+pub(crate) const HEADERS_READY: &str = "headers-ready";
 const SHARED_PCH_DIR: &str = "shared-pch";
 const DEBUGGER_SCRIPT: &str = ".wu/debugger/unreal_debugger.py";
 const HELD_BACK_MESSAGE: &str =
@@ -154,9 +158,20 @@ fn update_compile_database(
         fs::copy(&scoped, &full)?;
     }
 
-    let full_is_fresh = !options.force_compile_database && is_fresh(project, &full);
+    let mut full_is_fresh = !options.force_compile_database && is_fresh(project, &full);
+    if options.refresh_sources && full_is_fresh {
+        if can_generate_headers(engine) {
+            generate_headers(project, engine, options)?;
+        } else {
+            full_is_fresh = false;
+        }
+    }
     if !full_is_fresh {
+        // Generates the headers too.
         generate_compile_database(project, engine, options, &database_dir)?;
+    }
+    if options.refresh_sources {
+        println!("{HEADERS_READY}");
     }
     // Also names how the database was built, so a newer wu-unreal rebuilds it.
     let mut scope_marker = format!(
@@ -1177,13 +1192,18 @@ fn generate_compile_database(
     let started = SystemTime::now();
     let mut command = Command::new(&script);
     command.args(&args).current_dir(&project.dir);
-    if options.quiet {
-        command.stdout(std::process::Stdio::null());
-    }
-    let status = command
-        .status()
-        .with_context(|| format!("running {}", script.display()))?;
+    let running = || format!("running {}", script.display());
+    let (status, printed) = if options.quiet {
+        command.stderr(std::process::Stdio::inherit());
+        let output = command.output().with_context(running)?;
+        (output.status, output.stdout)
+    } else {
+        (command.status().with_context(running)?, Vec::new())
+    };
     if !status.success() {
+        if let Some(mistake) = first_error(&String::from_utf8_lossy(&printed)) {
+            bail!("{mistake}");
+        }
         bail!("UnrealBuildTool failed ({status}) while generating the compile database");
     }
 
@@ -1207,6 +1227,53 @@ fn generate_compile_database(
     }
     log(options, &format!("Wrote {}", expected.display()));
     Ok(())
+}
+
+/// Whether UnrealBuildTool has the mode that only runs UnrealHeaderTool.
+fn can_generate_headers(engine: &Engine) -> bool {
+    (engine.major, engine.minor) >= (5, 2)
+}
+
+/// Runs UnrealHeaderTool and nothing else. In an installed engine, generating
+/// the compile database also rewrites the response files of the normal build,
+/// which then compiles the whole project again.
+fn generate_headers(project: &Project, engine: &Engine, options: &SetupOptions) -> Result<()> {
+    let Some(target) = project.editor_target() else {
+        bail!(
+            "{} has no Editor target in Source/*.Target.cs",
+            project.name
+        );
+    };
+    log(options, "Generating headers with UnrealHeaderTool…");
+    let script = engine.build_script(options.platform);
+    // `Build.bat` waits for a running build, which this mode itself does not.
+    let output = Command::new(&script)
+        .arg("-Mode=UnrealHeaderTool")
+        .arg(format!(
+            "-Target={} {} Development -Project=\"{}\"",
+            target.name,
+            options.platform.name(),
+            path_string(&project.uproject)
+        ))
+        .arg("-WaitMutex")
+        .current_dir(&project.dir)
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .with_context(|| format!("running {}", script.display()))?;
+    if !output.status.success() {
+        if let Some(mistake) = first_error(&String::from_utf8_lossy(&output.stdout)) {
+            bail!("{mistake}");
+        }
+        bail!("UnrealHeaderTool failed ({})", output.status);
+    }
+    Ok(())
+}
+
+/// Most often a mistake in a header, such as an unknown specifier.
+fn first_error(printed: &str) -> Option<&str> {
+    printed.lines().map(str::trim).find(|line| {
+        line.to_ascii_lowercase().contains("): error") || line.starts_with("Unhandled exception:")
+    })
 }
 
 /// Replaces the entries this tool owns in a JSON array file (tasks.json,
@@ -1742,6 +1809,7 @@ mod tests {
                 &SetupOptions {
                     platform: Platform::Win64,
                     force_compile_database: false,
+                    refresh_sources: false,
                     skip_compile_database: false,
                     index_scope: scope,
                     quiet: true,
@@ -1891,6 +1959,7 @@ mod tests {
             &SetupOptions {
                 platform: Platform::Win64,
                 force_compile_database: false,
+                refresh_sources: false,
                 skip_compile_database: true,
                 index_scope: IndexScope::Dependencies,
                 quiet: true,
@@ -1916,6 +1985,7 @@ mod tests {
             &SetupOptions {
                 platform: Platform::Win64,
                 force_compile_database: false,
+                refresh_sources: false,
                 skip_compile_database: true,
                 index_scope: IndexScope::Dependencies,
                 quiet: true,

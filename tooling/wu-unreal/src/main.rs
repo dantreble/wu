@@ -85,6 +85,10 @@ enum Commands {
         /// Regenerate compile_commands.json even when it looks current.
         #[arg(long)]
         force: bool,
+        /// Pick up added and changed source files, and print a line once Unreal's
+        /// generated headers are up to date. Used by `wu-unreal clangd`.
+        #[arg(long, hide = true)]
+        refresh: bool,
         #[arg(long)]
         no_compile_db: bool,
         /// Which files clangd indexes.
@@ -176,6 +180,7 @@ fn run(cli: Cli) -> Result<()> {
             let mut options = setup::SetupOptions {
                 platform,
                 force_compile_database: false,
+                refresh_sources: false,
                 skip_compile_database: true,
                 index_scope: index,
                 quiet: false,
@@ -200,6 +205,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Setup {
             project,
             force,
+            refresh,
             no_compile_db,
             index,
             indexer,
@@ -213,6 +219,7 @@ fn run(cli: Cli) -> Result<()> {
                 &setup::SetupOptions {
                     platform,
                     force_compile_database: force,
+                    refresh_sources: refresh,
                     skip_compile_database: no_compile_db,
                     index_scope: index,
                     quiet,

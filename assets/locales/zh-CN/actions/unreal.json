@@ -2,5 +2,9 @@
   "unreal::NewClass": {
     "name": "新建类",
     "description": "从父类创建 Unreal Engine 类。"
+  },
+  "unreal::RefreshProject": {
+    "name": "刷新项目",
+    "description": "更新 Unreal 生成的头文件和 C++ 编译命令，例如在 Wu 之外添加类之后。"
   }
 }

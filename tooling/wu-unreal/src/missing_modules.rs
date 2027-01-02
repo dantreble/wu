@@ -106,8 +106,17 @@ impl Plan {
     }
 }
 
-/// `None` when `file` can include `header` already, or when wu cannot help:
-/// `file` is not the project's, or its module's `Build.cs` is unusual.
+/// Whether a file can use a header's module.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Access {
+    Available,
+    Addable(Plan),
+    /// wu cannot help: `file` is not the project's, its module's `Build.cs` is
+    /// unusual, or the modules would need each other.
+    Unavailable,
+}
+
+/// `None` when `file` can include `header` already, or when wu cannot help.
 pub fn plan(
     modules: &mut Modules,
     graph: Option<&TargetExport>,
@@ -115,16 +124,38 @@ pub fn plan(
     file: &str,
     header: &str,
 ) -> Option<Plan> {
-    let own = modules.containing(file)?;
-    let needed = modules.containing(header)?;
-    if own == needed || !is_under(&normalize(&own.build_rules), &normalize(project_dir)) {
-        return None;
+    match access(modules, graph, project_dir, file, header) {
+        Access::Addable(plan) => Some(plan),
+        Access::Available | Access::Unavailable => None,
     }
-    let rules = fs::read_to_string(&own.build_rules).ok()?;
+}
+
+/// Neither `file` nor its folder has to exist yet.
+pub fn access(
+    modules: &mut Modules,
+    graph: Option<&TargetExport>,
+    project_dir: &Path,
+    file: &str,
+    header: &str,
+) -> Access {
+    let (Some(own), Some(needed)) = (modules.containing(file), modules.containing(header)) else {
+        return Access::Unavailable;
+    };
+    if own == needed {
+        return Access::Available;
+    }
+    if !is_under(&normalize(&own.build_rules), &normalize(project_dir)) {
+        return Access::Unavailable;
+    }
+    let Ok(rules) = fs::read_to_string(&own.build_rules) else {
+        return Access::Unavailable;
+    };
     let listed = build_rules::dependencies(&rules);
-    if can_use(graph, &own.name, listed, &needed.name) || depends_on(graph, &needed.name, &own.name)
-    {
-        return None;
+    if can_use(graph, &own.name, listed, &needed.name) {
+        return Access::Available;
+    }
+    if depends_on(graph, &needed.name, &own.name) {
+        return Access::Unavailable;
     }
 
     let own_descriptor = DescriptorFile::of(Path::new(file));
@@ -143,7 +174,10 @@ pub fn plan(
         } else {
             Dependency::Private
         };
-    let rules = build_rules::add_dependency(&rules, &own.name, &needed.name, dependency)?;
+    let Some(rules) = build_rules::add_dependency(&rules, &own.name, &needed.name, dependency)
+    else {
+        return Access::Unavailable;
+    };
     let mut description = format!(
         "add module {} to {}",
         needed.name,
@@ -165,7 +199,7 @@ pub fn plan(
         ));
         changes.push((own.path, text));
     }
-    Some(Plan {
+    Access::Addable(Plan {
         description,
         changes,
     })

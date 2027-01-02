@@ -522,7 +522,7 @@ pub mod settings_profile_selector {
 pub mod unreal {
     use std::path::PathBuf;
 
-    use gpui::Action;
+    use gpui::{Action, actions};
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -535,6 +535,15 @@ pub mod unreal {
         #[serde(default)]
         pub folder: Option<PathBuf>,
     }
+
+    actions!(
+        unreal,
+        [
+            /// Brings Unreal's generated headers and the C++ compile commands up
+            /// to date, as after adding classes outside Wu.
+            RefreshProject,
+        ]
+    );
 }
 
 /// Opens the recent projects interface.

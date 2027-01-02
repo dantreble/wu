@@ -9,7 +9,7 @@ mod temporary_files;
 mod tweaks;
 
 use crate::code_index::resolver::{Document, Resolver, Target};
-use crate::code_index::{CodeIndex, Found, file_key, is_source_file, normalize};
+use crate::code_index::{CodeIndex, Found, file_key, is_source_file, is_under, normalize};
 use crate::index_command;
 use crate::index_scope::TargetExport;
 use crate::lsp::{offset_at, read_body, write_body};
@@ -17,13 +17,13 @@ use crate::missing_includes::{self, ADD_MODULE_COMMAND, SHORTEST_COMPLETION};
 use crate::missing_modules;
 use crate::modules::Modules;
 use crate::naming::{self, BooleanName};
-use crate::setup::{DATABASE_DIR, DATABASE_FILE, MODULES_FILE, SCOPE_FILE};
+use crate::setup::{DATABASE_DIR, DATABASE_FILE, HEADERS_READY, MODULES_FILE, SCOPE_FILE};
 use crate::shared_pch;
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufRead as _, BufReader, BufWriter, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -48,6 +48,9 @@ const CLANGD_DATABASE_CACHE: Duration = Duration::from_millis(5500);
 const INDEX_POLL: Duration = Duration::from_millis(10);
 /// From the protocol: a valid request that could not be done.
 const REQUEST_FAILED: i32 = -32803;
+/// Brings Unreal's generated headers and the compile database up to date. Also
+/// named in `crates/unreal_ui`.
+const REFRESH_COMMAND: &str = "wu-unreal.refresh";
 const SYMBOL_LIMIT: usize = 200;
 const WATCH_REGISTRATION: &str = "wu-unreal/watch";
 const PROGRESS_REQUEST: &str = "wu-unreal/progress";
@@ -129,6 +132,33 @@ struct Proxy {
     project_dir: PathBuf,
     engine: Option<PathBuf>,
     refresh: Mutex<Refresh>,
+    outdated_headers: Mutex<OutdatedHeaders>,
+}
+
+/// Headers that UnrealHeaderTool has yet to generate, as for a class that was
+/// just added or has moved to another line.
+#[derive(Default)]
+struct OutdatedHeaders {
+    /// Files that include one, and when they were last written at the time.
+    requested: HashMap<String, SystemTime>,
+    /// Such files that have unsaved changes, and so may have no class on disk.
+    unsaved: HashSet<String>,
+    /// When the current refresh began, or the last one if it succeeded.
+    refreshed: Option<SystemTime>,
+}
+
+impl OutdatedHeaders {
+    /// Whether to refresh for `file`, which was last written at `written`. Once
+    /// for each version of it: a header that is still missing then has a mistake
+    /// in it, or belongs to a module that is not built here.
+    fn should_refresh(&mut self, file: &str, written: SystemTime) -> bool {
+        let previous = self.requested.insert(file.to_string(), written);
+        previous != Some(written) && !self.covers(written)
+    }
+
+    fn covers(&self, written: SystemTime) -> bool {
+        self.refreshed.is_some_and(|refreshed| written <= refreshed)
+    }
 }
 
 /// Whether the compile database is being generated.
@@ -189,6 +219,7 @@ pub fn run(args: ClangdArgs) -> Result<()> {
         project_dir: std::env::current_dir()?,
         engine: args.engine.clone(),
         refresh: Mutex::default(),
+        outdated_headers: Mutex::default(),
     });
 
     std::thread::spawn({
@@ -234,6 +265,11 @@ impl Proxy {
     }
 
     fn from_clangd(self: &Arc<Self>, body: Vec<u8>) -> Result<()> {
+        if mentions_outdated_header(&body)
+            && let Some(path) = file_with_outdated_header(&serde_json::from_slice(&body)?)
+        {
+            self.generate_headers_for(path);
+        }
         if lock(&self.initialize_id).is_some() {
             let mut message: Value = serde_json::from_slice(&body)?;
             if message.get("method").is_none()
@@ -322,11 +358,35 @@ impl Proxy {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                if command != ADD_MODULE_COMMAND && command != naming::RENAME_COMMAND {
+                if ![ADD_MODULE_COMMAND, REFRESH_COMMAND, naming::RENAME_COMMAND]
+                    .contains(&command.as_str())
+                {
                     *lock(&self.tweak) = Tweak::requested(&message);
                     return self.send_to_clangd(&body);
                 }
                 let id = envelope.id.context("a request without an id")?;
+                if command == REFRESH_COMMAND {
+                    // With files, only if no refresh has seen them yet.
+                    let files = message.pointer("/params/arguments");
+                    let is_covered = files.and_then(Value::as_array).is_some_and(|files| {
+                        !files.is_empty()
+                            && files.iter().filter_map(Value::as_str).all(|file| {
+                                let written = Path::new(file).metadata();
+                                written.and_then(|metadata| metadata.modified()).is_ok_and(
+                                    |written| lock(&self.outdated_headers).covers(written),
+                                )
+                            })
+                    });
+                    let answer = if is_covered || self.start_refresh() {
+                        json!({ "result": null })
+                    } else {
+                        json!({ "error": {
+                            "code": REQUEST_FAILED,
+                            "message": "Set up the project with `wu-unreal setup` first",
+                        } })
+                    };
+                    return self.respond(&id, answer);
+                }
                 let proxy = self.clone();
                 std::thread::spawn(move || {
                     let argument = message
@@ -362,6 +422,20 @@ impl Proxy {
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
                 self.track_document(&method, &serde_json::from_slice(&body)?);
                 self.send_to_clangd(&body)
+            }
+            "textDocument/didSave" => {
+                self.send_to_clangd(&body)?;
+                let message: Value = serde_json::from_slice(&body)?;
+                let path = message
+                    .pointer("/params/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .and_then(path_of);
+                if let Some(path) = path
+                    && lock(&self.outdated_headers).unsaved.remove(&path)
+                {
+                    self.generate_headers_for(path);
+                }
+                Ok(())
             }
             "workspace/didChangeWatchedFiles" => {
                 let message: Value = serde_json::from_slice(&body)?;
@@ -1180,12 +1254,36 @@ impl Proxy {
         }
     }
 
-    /// Generates the compile database again, so that clangd finds the headers
-    /// of an added module.
-    fn start_refresh(self: &Arc<Self>) {
+    /// Starts a refresh when a header that Unreal generates is missing or
+    /// outdated, as for a class that was just added, from wu or elsewhere.
+    fn generate_headers_for(self: &Arc<Self>, path: String) {
+        if !is_under(&path, &normalize(&self.project_dir)) {
+            return;
+        }
+        let Ok(contents) = std::fs::read(&path) else {
+            return;
+        };
+        let text = lock(&self.documents).get(&path).cloned();
+        if text.is_some_and(|text| !is_saved_as(&text, &contents)) {
+            lock(&self.outdated_headers).unsaved.insert(path);
+            return;
+        }
+        let written = Path::new(&path)
+            .metadata()
+            .and_then(|metadata| metadata.modified());
+        let should_refresh = written
+            .is_ok_and(|written| lock(&self.outdated_headers).should_refresh(&path, written));
+        if should_refresh {
+            self.start_refresh();
+        }
+    }
+
+    /// Generates Unreal's headers and the compile database again, so that clangd
+    /// finds those of an added class or module. Returns whether it could.
+    fn start_refresh(self: &Arc<Self>) -> bool {
         // Nothing to refresh in a project that was never set up.
         if !self.project_dir.join(DATABASE_FILE).exists() {
-            return;
+            return false;
         }
         let previous = {
             let mut refresh = lock(&self.refresh);
@@ -1196,7 +1294,7 @@ impl Proxy {
             std::mem::replace(&mut *refresh, next)
         };
         if previous != Refresh::Idle {
-            return;
+            return true;
         }
         let proxy = self.clone();
         std::thread::spawn(move || {
@@ -1235,11 +1333,27 @@ impl Proxy {
             }
             report(json!({ "kind": "end" }));
         });
+        true
     }
 
     fn refresh_project(&self) -> Result<()> {
+        lock(&self.outdated_headers).refreshed = Some(SystemTime::now());
+        let result = self.run_setup();
+        if result.is_err() {
+            lock(&self.outdated_headers).refreshed = None;
+        }
+        result
+    }
+
+    fn run_setup(&self) -> Result<()> {
+        let database = self.project_dir.join(DATABASE_FILE);
+        let written = || database.metadata().and_then(|file| file.modified()).ok();
+        let database_written = written();
         let mut command = Command::new(std::env::current_exe()?);
-        command.arg("setup").arg(&self.project_dir).arg("--quiet");
+        command
+            .arg("setup")
+            .arg(&self.project_dir)
+            .args(["--quiet", "--refresh"]);
         if let Some(engine) = &self.engine {
             command.arg("--engine").arg(engine);
         }
@@ -1255,9 +1369,29 @@ impl Proxy {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let output = command.stdin(Stdio::null()).output()?;
-        if !output.status.success() {
-            let errors = String::from_utf8_lossy(&output.stderr);
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let output = child.stdout.take().context("no output from setup")?;
+        let mut error_output = child.stderr.take().context("no errors from setup")?;
+        let errors = std::thread::spawn(move || {
+            let mut errors = Vec::new();
+            error_output.read_to_end(&mut errors).ok();
+            errors
+        });
+        for line in BufReader::new(output).lines() {
+            // clangd needs nothing else for a class in a module it knows: it
+            // borrows the command of a file nearby.
+            if line? == HEADERS_READY {
+                self.compile_open_files()?;
+            }
+        }
+        let status = child.wait()?;
+        let errors = errors.join().unwrap_or_default();
+        if !status.success() {
+            let errors = String::from_utf8_lossy(&errors);
             let reason = errors.lines().rfind(|line| !line.trim().is_empty());
             anyhow::bail!(
                 "{}",
@@ -1266,9 +1400,16 @@ impl Proxy {
                     .trim_start_matches("wu-unreal: ")
             );
         }
-        std::thread::sleep(CLANGD_DATABASE_CACHE);
-        // clangd compiles the open files again, with their new commands, when
-        // any of them is saved.
+        if written() != database_written {
+            std::thread::sleep(CLANGD_DATABASE_CACHE);
+            self.compile_open_files()?;
+        }
+        Ok(())
+    }
+
+    /// clangd compiles the open files whose commands or headers changed when any
+    /// of them is saved.
+    fn compile_open_files(&self) -> Result<()> {
         let open: Option<String> = lock(&self.documents).keys().next().cloned();
         if let Some(uri) = open.and_then(|path| Url::from_file_path(path).ok()) {
             self.send_to_clangd(
@@ -1381,8 +1522,56 @@ fn advertise_command(initialize_answer: &mut Value) {
         .entry("executeCommandProvider")
         .or_insert_with(|| json!({ "commands": [] }));
     if let Some(commands) = provider.get_mut("commands").and_then(Value::as_array_mut) {
-        commands.push(json!(ADD_MODULE_COMMAND));
+        commands.extend([json!(ADD_MODULE_COMMAND), json!(REFRESH_COMMAND)]);
     }
+}
+
+/// Whether clangd reports a missing or outdated header that Unreal generates. Only
+/// looks for the words, to avoid parsing every message.
+fn mentions_outdated_header(body: &[u8]) -> bool {
+    let contains = |text: &[u8], wanted: &[u8]| {
+        text.windows(wanted.len())
+            .any(|candidate| candidate == wanted)
+    };
+    // clangd writes the method before the contents.
+    let start = body.get(..100).unwrap_or(body);
+    contains(start, b"textDocument/publishDiagnostics")
+        && (contains(body, b".generated.h'") || contains(body, b"'FID_"))
+}
+
+/// The file whose diagnostics say that a header Unreal generates is missing or
+/// outdated.
+fn file_with_outdated_header(diagnostics: &Value) -> Option<String> {
+    let params = diagnostics.get("params")?;
+    params
+        .get("diagnostics")?
+        .as_array()?
+        .iter()
+        .any(|diagnostic| {
+            let text = diagnostic.get("message").and_then(Value::as_str);
+            let code = diagnostic.get("code").and_then(Value::as_str);
+            text.is_some_and(|text| {
+                code == Some("pp_file_not_found") && text.contains(".generated.h'")
+                    // The names of Unreal's macros hold the line they are on, so
+                    // adding a line above a class makes its header outdated.
+                    || text.contains("'FID_")
+            })
+        })
+        .then(|| path_of(params.get("uri")?.as_str()?))?
+}
+
+/// Whether wu's text is what the file holds. wu keeps the byte order mark and
+/// the kind of line ending to itself.
+fn is_saved_as(text: &str, contents: &[u8]) -> bool {
+    let contents = contents.strip_prefix(b"\xef\xbb\xbf").unwrap_or(contents);
+    let without_returns = |bytes: &'_ [u8]| -> Vec<u8> {
+        bytes
+            .iter()
+            .copied()
+            .filter(|byte| *byte != b'\r')
+            .collect()
+    };
+    without_returns(text.as_bytes()) == without_returns(contents)
 }
 
 pub fn apply_change(text: &mut String, change: &Value) {
@@ -1467,5 +1656,52 @@ mod tests {
         assert_eq!(text, "int é😀z, y;\n");
         apply_change(&mut text, &json!({ "text": "whole" }));
         assert_eq!(text, "whole");
+    }
+
+    #[test]
+    fn finds_files_with_outdated_headers() {
+        let message = |diagnostic: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"diagnostics":[{diagnostic}],"uri":"{}"}}}}"#,
+                Url::from_file_path(std::env::temp_dir().join("Door.cpp")).unwrap()
+            )
+        };
+        let find = |message: &str| {
+            mentions_outdated_header(message.as_bytes())
+                .then(|| file_with_outdated_header(&serde_json::from_str(message).unwrap()))
+                .flatten()
+        };
+        let missing = message(
+            r#"{"code":"pp_file_not_found","message":"In included file: 'Door.generated.h' file not found"}"#,
+        );
+        assert!(find(&missing).unwrap().ends_with("/Door.cpp"));
+        let moved = message(
+            r#"{"code":"unknown_typename","message":"Unknown type name 'FID_Game_Door_h_10_PROLOG'"}"#,
+        );
+        assert!(find(&moved).is_some());
+        for other in [
+            r#"{"code":"pp_file_not_found","message":"'Door.h' file not found"}"#,
+            r#"{"code":"unknown_typename","message":"unknown type 'Door.generated.h'"}"#,
+        ] {
+            assert_eq!(find(&message(other)), None);
+        }
+    }
+
+    #[test]
+    fn refreshes_once_for_each_version_of_a_file() {
+        let time = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let mut missing = OutdatedHeaders::default();
+        assert!(missing.should_refresh("Door.h", time(10)));
+        assert!(!missing.should_refresh("Door.h", time(10)));
+        // The refresh that is running or done has seen this one.
+        missing.refreshed = Some(time(20));
+        assert!(!missing.should_refresh("Door.cpp", time(10)));
+        assert!(missing.should_refresh("Door.h", time(30)));
+    }
+
+    #[test]
+    fn compares_text_as_wu_sends_it() {
+        assert!(is_saved_as("a\nb\n", b"\xef\xbb\xbfa\r\nb\r\n"));
+        assert!(!is_saved_as("a\nb", b"a\r\n"));
     }
 }
