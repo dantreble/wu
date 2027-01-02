@@ -1,0 +1,50 @@
+diff --git a/clang-tools-extra/clangd/tool/CMakeLists.txt b/clang-tools-extra/clangd/tool/CMakeLists.txt
+index 1bd6a1f86..af1e429a8 100644
+--- a/clang-tools-extra/clangd/tool/CMakeLists.txt
++++ b/clang-tools-extra/clangd/tool/CMakeLists.txt
+@@ -9,8 +9,14 @@ add_clang_library(clangdMain STATIC
+   DISABLE_PCH_REUSE
+   )
+ 
++# The default Windows heap keeps hundreds of MB that clangd has freed.
++if(MSVC)
++  set(CLANGD_MANIFEST clangd.manifest)
++endif()
++
+ add_clang_tool(clangd
+   ClangdToolMain.cpp
++  ${CLANGD_MANIFEST}
+   $<TARGET_OBJECTS:obj.clangDaemonTweaks>
+   )
+ 
+diff --git a/clang-tools-extra/clangd/tool/clangd.manifest b/clang-tools-extra/clangd/tool/clangd.manifest
+new file mode 100644
+index 000000000..fc930a4d5
+--- /dev/null
++++ b/clang-tools-extra/clangd/tool/clangd.manifest
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
++<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
++  <application xmlns="urn:schemas-microsoft-com:asm.v3">
++    <windowsSettings>
++      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
++    </windowsSettings>
++  </application>
++</assembly>
+diff --git a/llvm/lib/Support/Windows/Threading.inc b/llvm/lib/Support/Windows/Threading.inc
+index 9186e277b..70a614966 100644
+--- a/llvm/lib/Support/Windows/Threading.inc
++++ b/llvm/lib/Support/Windows/Threading.inc
+@@ -28,8 +28,10 @@ namespace llvm {
+ HANDLE
+ llvm_execute_on_thread_impl(unsigned(__stdcall *ThreadFunc)(void *), void *Arg,
+                             std::optional<unsigned> StackSizeInBytes) {
+-  HANDLE hThread = (HANDLE)::_beginthreadex(NULL, StackSizeInBytes.value_or(0),
+-                                            ThreadFunc, Arg, 0, NULL);
++  // Without the flag, Windows commits the whole stack of every thread.
++  HANDLE hThread = (HANDLE)::_beginthreadex(
++      NULL, StackSizeInBytes.value_or(0), ThreadFunc, Arg,
++      STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+ 
+   if (!hThread)
+     ReportLastErrorFatal("_beginthreadex failed");

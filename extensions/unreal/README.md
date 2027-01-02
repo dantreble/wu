@@ -109,10 +109,17 @@ UnrealBuildTool leaves it out of the compile database. On Windows setup adds the
 header back for your modules and plugins, so clangd does not report types that your
 code gets from it as missing. The project does not need to be built first.
 
-This costs memory and time: on a UE 5.7 game, a file took about 1.8 GB while it
-loaded and 0.5 GB after, and 43 seconds instead of 17 to show its first errors. Up to
-6 files load at once. If opening many tabs runs out of memory, lower `-j=6` in
-`.wu/settings.json`: with `-j=2`, six files peaked at 3.3 GB instead of 9.
+When `wu-unreal` comes with its own clangd, in a `clangd` folder next to it, setup also
+prepares that header once for all files. On a UE 5.7 game this took 50 seconds the
+first time and 261 MB in `.wu`. Six open files then loaded in 16 to 18 seconds, peaked
+at 2.7 GB and settled at about 450 MB. When an engine header changes, files load slowly
+until setup runs again. Modules that set `PCHUsage` to `NoPCHs` or `NoSharedPCHs` do not
+get the faster loading.
+
+With the clangd that Wu downloads, every file reads the header again: the same six
+files took about a minute, peaked at 9 GB and settled at about 800 MB, and used about
+1.2 GB after adding an `#include`. Up to 6 files load at once. If opening many tabs runs
+out of memory, lower `-j=6` in `.wu/settings.json`: with `-j=2`, they peaked at 3.3 GB.
 
 The engine is outside your project folder, where clangd would ignore the
 project's compile database, so `.wu/settings.json` starts clangd with

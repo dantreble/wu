@@ -1,0 +1,363 @@
+diff --git a/clang-tools-extra/clangd/Compiler.cpp b/clang-tools-extra/clangd/Compiler.cpp
+index 4644cd7..c63007b 100644
+--- a/clang-tools-extra/clangd/Compiler.cpp
++++ b/clang-tools-extra/clangd/Compiler.cpp
+@@ -7,13 +7,18 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "Compiler.h"
++#include "Diagnostics.h"
+ #include "support/Logger.h"
+ #include "clang/Basic/TargetInfo.h"
+ #include "clang/Driver/CreateInvocationFromArgs.h"
+ #include "clang/Frontend/CompilerInvocation.h"
++#include "clang/Frontend/FrontendActions.h"
+ #include "clang/Lex/PreprocessorOptions.h"
+ #include "clang/Serialization/PCHContainerOperations.h"
++#include "llvm/ADT/StringMap.h"
+ #include "llvm/ADT/StringRef.h"
++#include <chrono>
++#include <mutex>
+ 
+ namespace clang {
+ namespace clangd {
+@@ -59,10 +64,8 @@ void disableUnsupportedOptions(CompilerInvocation &CI) {
+   CI.getDependencyOutputOpts().DOTOutputFile.clear();
+   CI.getDependencyOutputOpts().ModuleDependencyOutputDir.clear();
+ 
+-  // Disable any pch generation/usage operations. Since serialized preamble
+-  // format is unstable, using an incompatible one might result in unexpected
+-  // behaviours, including crashes.
+-  CI.getPreprocessorOpts().ImplicitPCHInclude.clear();
++  // Disable any pch generation operations. buildCompilerInvocation() decides
++  // whether an existing PCH can be used.
+   CI.getPreprocessorOpts().PrecompiledPreambleBytes = {0, false};
+   CI.getPreprocessorOpts().PCHThroughHeader.clear();
+   CI.getPreprocessorOpts().PCHWithHdrStop = false;
+@@ -92,6 +95,91 @@ void disableUnsupportedOptions(CompilerInvocation &CI) {
+   CI.getLangOpts().XRayNeverInstrumentFiles.clear();
+ }
+ 
++// Loads the PCH the way a parse would, with an empty main file. Clang checks
++// that it comes from this very build of clang, that the language options match,
++// and that none of its headers changed.
++bool canLoadPCH(const CompilerInvocation &CI,
++                       llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS) {
++  auto Probe = std::make_unique<CompilerInvocation>(CI);
++  Probe->getPreprocessorOpts().clearRemappedFiles();
++  // These follow the PCH, and do not affect whether it loads.
++  Probe->getPreprocessorOpts().Includes.clear();
++  Probe->getPreprocessorOpts().MacroIncludes.clear();
++  if (Probe->getFrontendOpts().Inputs.empty())
++    return false;
++  const FrontendInputFile Input = Probe->getFrontendOpts().Inputs[0];
++  std::string PCH = Probe->getPreprocessorOpts().ImplicitPCHInclude;
++  StoreDiags Diags;
++  auto Clang = prepareCompilerInstance(
++      std::move(Probe), /*Preamble=*/nullptr,
++      llvm::MemoryBuffer::getMemBuffer("", Input.getFile()), std::move(VFS),
++      Diags);
++  if (!Clang)
++    return false;
++  SyntaxOnlyAction Action;
++  bool Loaded = Action.BeginSourceFile(*Clang, Input);
++  bool Usable = Loaded && !Clang->getDiagnostics().hasErrorOccurred();
++  if (Loaded)
++    Action.EndSourceFile();
++  if (!Usable) {
++    std::string Reason = "unknown error";
++    for (const Diag &D : Diags.take())
++      if (D.Severity >= DiagnosticsEngine::Error) {
++        Reason = D.Message;
++        break;
++      }
++    elog("Parsing headers instead of using PCH {0}: {1}", PCH, Reason);
++  }
++  return Usable;
++}
++
++// Parsing with an unusable PCH fails before the first token, and the user would
++// see a file without any errors. The PCH only repeats headers that the command
++// also includes, so it can be dropped.
++static void dropUnusablePCH(CompilerInvocation &CI, const ParseInputs &Inputs) {
++  std::string &PCH = CI.getPreprocessorOpts().ImplicitPCHInclude;
++  if (PCH.empty())
++    return;
++  auto VFS = Inputs.TFS->view(Inputs.CompileCommand.Directory);
++  // Also the case for callers that scan a file without reading any others.
++  if (!VFS->exists(PCH)) {
++    vlog("Parsing headers instead of using PCH {0}: no such file", PCH);
++    PCH.clear();
++    return;
++  }
++  // Checking takes a stat for each header in the PCH, and this runs on every
++  // keystroke.
++  constexpr auto CheckInterval = std::chrono::seconds(10);
++  struct Result {
++    std::chrono::steady_clock::time_point Checked;
++    bool Usable;
++  };
++  static std::mutex Mutex;
++  static llvm::StringMap<Result> Results;
++
++  std::string Key = Inputs.CompileCommand.Directory;
++  for (const std::string &Arg : Inputs.CompileCommand.CommandLine)
++    if (Arg != Inputs.CompileCommand.Filename)
++      Key += '\0' + Arg;
++  auto Now = std::chrono::steady_clock::now();
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    auto It = Results.find(Key);
++    if (It != Results.end() && Now - It->second.Checked < CheckInterval) {
++      if (!It->second.Usable)
++        PCH.clear();
++      return;
++    }
++  }
++  bool Usable = canLoadPCH(CI, std::move(VFS));
++  {
++    std::lock_guard<std::mutex> Lock(Mutex);
++    Results[Key] = {std::chrono::steady_clock::now(), Usable};
++  }
++  if (!Usable)
++    PCH.clear();
++}
++
+ std::unique_ptr<CompilerInvocation>
+ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+                         std::vector<std::string> *CC1Args) {
+@@ -124,6 +212,7 @@ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+   CI->getLangOpts().RetainCommentsFromSystemHeaders = true;
+ 
+   disableUnsupportedOptions(*CI);
++  dropUnusablePCH(*CI, Inputs);
+   return CI;
+ }
+ 
+diff --git a/clang-tools-extra/clangd/Compiler.h b/clang-tools-extra/clangd/Compiler.h
+index 5e5e23d..5c5449d 100644
+--- a/clang-tools-extra/clangd/Compiler.h
++++ b/clang-tools-extra/clangd/Compiler.h
+@@ -73,6 +73,10 @@ struct ParseInputs {
+ /// flags.
+ void disableUnsupportedOptions(CompilerInvocation &CI);
+ 
++/// Whether the invocation's PCH can be used. Logs the reason if not.
++bool canLoadPCH(const CompilerInvocation &CI,
++                llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> VFS);
++
+ /// Builds compiler invocation that could be used to build AST or preamble.
+ std::unique_ptr<CompilerInvocation>
+ buildCompilerInvocation(const ParseInputs &Inputs, clang::DiagnosticConsumer &D,
+diff --git a/clang-tools-extra/clangd/ParsedAST.cpp b/clang-tools-extra/clangd/ParsedAST.cpp
+index df56420..675c1de 100644
+--- a/clang-tools-extra/clangd/ParsedAST.cpp
++++ b/clang-tools-extra/clangd/ParsedAST.cpp
+@@ -476,6 +476,10 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
+     Preamble->RequiredModules->adjustHeaderSearchOptions(
+         CI->getHeaderSearchOpts());
+ 
++  std::unique_ptr<CompilerInvocation> WithoutPreamble;
++  if (Preamble)
++    WithoutPreamble = std::make_unique<CompilerInvocation>(*CI);
++
+   std::optional<PreamblePatch> Patch;
+   // We might use an ignoring diagnostic consumer if they are going to be
+   // dropped later on to not pay for extra latency by processing them.
+@@ -538,7 +542,15 @@ ParsedAST::build(llvm::StringRef Filename, const ParseInputs &Inputs,
+   if (!Action->BeginSourceFile(*Clang, MainInput)) {
+     elog("BeginSourceFile() failed when building AST for {0}",
+          MainInput.getFile());
+-    return std::nullopt;
++    if (!WithoutPreamble)
++      return std::nullopt;
++    // Without this the file would look free of errors. It is slow, but only
++    // until the next edit, which builds a new preamble.
++    Preamble->Unreadable = true;
++    Action.reset();
++    Clang.reset();
++    return build(Filename, Inputs, std::move(WithoutPreamble),
++                 CompilerInvocationDiags, /*Preamble=*/nullptr);
+   }
+   // If we saw an include guard in the preamble section of the main file,
+   // mark the main-file as include-guarded.
+diff --git a/clang-tools-extra/clangd/Preamble.cpp b/clang-tools-extra/clangd/Preamble.cpp
+index 31f141f..9469ce1 100644
+--- a/clang-tools-extra/clangd/Preamble.cpp
++++ b/clang-tools-extra/clangd/Preamble.cpp
+@@ -668,6 +668,7 @@ buildPreamble(PathRef FileName, CompilerInvocation CI,
+     auto Result = std::make_shared<PreambleData>(std::move(*BuiltPreamble));
+     Result->Version = Inputs.Version;
+     Result->CompileCommand = Inputs.CompileCommand;
++    Result->PCH = CI.getPreprocessorOpts().ImplicitPCHInclude;
+     Result->Diags = std::move(Diags);
+     Result->Includes = CapturedInfo.takeIncludes();
+     Result->Pragmas = std::make_shared<const include_cleaner::PragmaIncludes>(
+@@ -744,6 +745,8 @@ bool isPreambleCompatible(const PreambleData &Preamble,
+ 
+   return compileCommandsAreEqual(Inputs.CompileCommand,
+                                  Preamble.CompileCommand) &&
++         !Preamble.Unreadable &&
++         CI.getPreprocessorOpts().ImplicitPCHInclude == Preamble.PCH &&
+          Preamble.Preamble.CanReuse(CI, *ContentsBuffer, Bounds, *VFS) &&
+          (!Preamble.RequiredModules ||
+           Preamble.RequiredModules->canReuse(CI, VFS)) &&
+diff --git a/clang-tools-extra/clangd/Preamble.h b/clang-tools-extra/clangd/Preamble.h
+index 8a5edf1..50eaf4f 100644
+--- a/clang-tools-extra/clangd/Preamble.h
++++ b/clang-tools-extra/clangd/Preamble.h
+@@ -43,6 +43,7 @@
+ 
+ #include <cstddef>
+ #include <functional>
++#include <atomic>
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -103,6 +104,12 @@ struct PreambleData {
+   // Version of the ParseInputs this preamble was built from.
+   std::string Version;
+   tooling::CompileCommand CompileCommand;
++  // The PCH this preamble continues, or empty. It is dropped when its headers
++  // change, and then the preamble cannot be loaded either.
++  std::string PCH;
++  // Set when this preamble's temporary file could not be read back, for example
++  // because the disk was full or the file was deleted.
++  mutable std::atomic<bool> Unreadable = false;
+   // Target options used when building the preamble. Changes in target can cause
+   // crashes when deserializing preamble, this enables consumers to use the
+   // same target (without reparsing CompileCommand).
+diff --git a/clang-tools-extra/clangd/TUScheduler.cpp b/clang-tools-extra/clangd/TUScheduler.cpp
+index 0661ecb..88b2e7d 100644
+--- a/clang-tools-extra/clangd/TUScheduler.cpp
++++ b/clang-tools-extra/clangd/TUScheduler.cpp
+@@ -1252,9 +1252,16 @@ void ASTWorker::generateDiagnostics(
+     updateASTSignals(**AST);
+   } else {
+     // Failed to build the AST, at least report diagnostics from the
+-    // command line if there were any.
+-    // FIXME: we might have got more errors while trying to build the
+-    // AST, surface them too.
++    // command line if there were any. Say that there are no others, because the
++    // file would look free of errors.
++    Diag Failed;
++    Failed.Message = "clangd could not parse this file, so its errors are not "
++                     "shown. See clangd's log for the reason.";
++    Failed.Severity = DiagnosticsEngine::Error;
++    Failed.File = FileName;
++    Failed.AbsFile = FileName;
++    Failed.InsideMainFile = true;
++    CIDiags.push_back(std::move(Failed));
+     Callbacks.onFailedAST(FileName, Inputs.Version, CIDiags, RunPublish);
+   }
+ 
+diff --git a/clang-tools-extra/clangd/index/StdLib.cpp b/clang-tools-extra/clangd/index/StdLib.cpp
+index 2960053..0f185c9 100644
+--- a/clang-tools-extra/clangd/index/StdLib.cpp
++++ b/clang-tools-extra/clangd/index/StdLib.cpp
+@@ -201,8 +201,10 @@ SymbolSlab indexStandardLibrary(llvm::StringRef HeaderSources,
+                                 std::unique_ptr<CompilerInvocation> CI,
+                                 const StdLibLocation &Loc,
+                                 const ThreadsafeFS &TFS) {
+-  if (CI->getFrontendOpts().Inputs.size() != 1 ||
+-      !CI->getPreprocessorOpts().ImplicitPCHInclude.empty()) {
++  // The umbrella header is all that is needed here.
++  CI->getPreprocessorOpts().ImplicitPCHInclude.clear();
++  CI->getPreprocessorOpts().Includes.clear();
++  if (CI->getFrontendOpts().Inputs.size() != 1) {
+     elog("Indexing standard library failed: bad CompilerInvocation");
+     assert(false && "indexing stdlib with a dubious CompilerInvocation!");
+     return SymbolSlab();
+diff --git a/clang-tools-extra/clangd/tool/Check.cpp b/clang-tools-extra/clangd/tool/Check.cpp
+index 03c4f58..9756e60 100644
+--- a/clang-tools-extra/clangd/tool/Check.cpp
++++ b/clang-tools-extra/clangd/tool/Check.cpp
+@@ -60,12 +60,15 @@
+ #include "clang/Basic/LLVM.h"
+ #include "clang/Format/Format.h"
+ #include "clang/Frontend/CompilerInvocation.h"
++#include "clang/Frontend/FrontendActions.h"
++#include "clang/Lex/PreprocessorOptions.h"
+ #include "clang/Tooling/CompilationDatabase.h"
+ #include "llvm/ADT/ArrayRef.h"
+ #include "llvm/ADT/STLExtras.h"
+ #include "llvm/ADT/SmallString.h"
+ #include "llvm/Support/Chrono.h"
+ #include "llvm/Support/CommandLine.h"
++#include "llvm/Support/FileSystem.h"
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/Process.h"
+ #include <array>
+@@ -86,6 +89,13 @@ llvm::cl::opt<std::string> CheckTidyTime{
+     "check-tidy-time",
+     llvm::cl::desc("Print the overhead of checks matching this glob"),
+     llvm::cl::init("")};
++llvm::cl::opt<std::string> CheckBuildPCH{
++    "check-build-pch",
++    llvm::cl::desc("With --check, only write a PCH of the file to this path. "
++                   "Files use it with -include-pch, as long as they also "
++                   "include the file's headers"),
++    llvm::cl::init(""),
++};
+ llvm::cl::opt<std::string> CheckFileLines{
+     "check-lines",
+     llvm::cl::desc(
+@@ -242,6 +252,44 @@ public:
+     return true;
+   }
+ 
++  // Write a PCH of the file to Output, unless the one there is still good.
++  bool buildPCH(const ThreadsafeFS &TFS, llvm::StringRef Output) {
++    auto VFS = TFS.view(Cmd.Directory);
++    if (VFS->exists(Output)) {
++      auto Use = std::make_unique<CompilerInvocation>(*Invocation);
++      Use->getPreprocessorOpts().ImplicitPCHInclude = Output.str();
++      if (canLoadPCH(*Use, VFS)) {
++        log("PCH {0} is up to date", Output);
++        return true;
++      }
++    }
++    // As for preambles: nothing needs the bodies, and the index has comments.
++    Invocation->getFrontendOpts().SkipFunctionBodies = true;
++    Invocation->getPreprocessorOpts().WriteCommentListToPCH = false;
++    Invocation->getFrontendOpts().ProgramAction = frontend::GeneratePCH;
++    // Clang writes to a temporary file first, and renames it if all went well.
++    Invocation->getFrontendOpts().OutputFile = Output.str();
++    Invocation->getFrontendOpts().UseTemporary = true;
++    StoreDiags Diags;
++    auto Clang = prepareCompilerInstance(
++        std::move(Invocation), /*Preamble=*/nullptr,
++        llvm::MemoryBuffer::getMemBufferCopy(Inputs.Contents, File),
++        VFS, Diags);
++    if (!Clang) {
++      elog("Failed to prepare the compiler");
++      return false;
++    }
++    GeneratePCHAction Action;
++    bool Built = Clang->ExecuteAction(Action);
++    ErrCount += showErrors(Diags.take());
++    if (!Built || !llvm::sys::fs::exists(Output)) {
++      elog("Failed to build PCH {0}", Output);
++      return false;
++    }
++    log("Built PCH {0}", Output);
++    return true;
++  }
++
+   // Build preamble and AST, and index them.
+   bool buildAST() {
+     log("Building preamble...");
+@@ -521,8 +569,11 @@ bool check(llvm::StringRef File, const ThreadsafeFS &TFS,
+           ? File
+           : /*Don't turn on local configs for an arbitrary temp path.*/ ""));
+   Checker C(File, Opts);
+-  if (!C.buildCommand(TFS) || !C.buildInvocation(TFS, Contents) ||
+-      !C.buildAST())
++  if (!C.buildCommand(TFS) || !C.buildInvocation(TFS, Contents))
++    return false;
++  if (!CheckBuildPCH.empty())
++    return C.buildPCH(TFS, CheckBuildPCH);
++  if (!C.buildAST())
+     return false;
+   C.buildInlayHints(LineRange);
+   C.buildSemanticHighlighting(LineRange);
