@@ -7,12 +7,15 @@
 //! The files come from the templates the engine ships, the ones Unreal's own
 //! "New C++ Class" wizard fills in, and go where that wizard would put them.
 
-use crate::code_index::scanner::{EXPORTED, FINAL, Lexer, TokenKind, UNREAL_CLASS};
+use crate::code_index::scanner::{EXPORTED, FINAL, UNREAL_CLASS};
 use crate::code_index::{Found, Index, file_key, normalize};
 use crate::engine::{self, Engine};
 use crate::index_command;
+use crate::index_scope::TargetExport;
+use crate::missing_modules::{self, Access};
 use crate::modules::Modules;
 use crate::project::Project;
+use crate::setup::{DATABASE_DIR, MODULES_FILE};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -57,6 +60,9 @@ pub struct Parent {
     /// As written in an `#include`.
     #[serde(default)]
     pub include: String,
+    /// The path of the file that declares it.
+    #[serde(default)]
+    pub header: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -115,6 +121,8 @@ enum Message<'a> {
     Created {
         id: u64,
         files: &'a [CreatedFile],
+        /// Why a module the class needs was not added, though the files exist.
+        problem: Option<String>,
     },
     Rejected {
         id: u64,
@@ -129,6 +137,8 @@ struct Plan {
     /// Relative to the project, with forward slashes.
     header: String,
     source: String,
+    /// What else changes in the project.
+    changes: Vec<String>,
     warnings: Vec<String>,
 }
 
@@ -178,6 +188,16 @@ pub fn run(args: NewClassArgs) -> Result<()> {
         common: &common,
     })?;
 
+    let graph = project.dir.join(DATABASE_DIR).join(MODULES_FILE);
+    // Without it, as before setup, only modules that Build.cs lists are known.
+    let graph = graph
+        .exists()
+        .then(|| TargetExport::load(&graph))
+        .and_then(|graph| {
+            graph
+                .inspect_err(|error| eprintln!("wu-unreal: {error:#}"))
+                .ok()
+        });
     let taken = Mutex::new(TakenNames::default());
     std::thread::scope(|scope| {
         // Not stopped when the dialog closes: a first index of the engine takes a
@@ -192,7 +212,14 @@ pub fn run(args: NewClassArgs) -> Result<()> {
         });
         for line in std::io::stdin().lock().lines() {
             let request: Request = serde_json::from_str(&line?)?;
-            answer(&project, &engine, &modules, &taken, &request)?;
+            answer(
+                &project,
+                &engine,
+                &modules,
+                graph.as_ref(),
+                &taken,
+                &request,
+            )?;
         }
         Ok(())
     })
@@ -208,18 +235,28 @@ fn answer(
     project: &Project,
     engine: &Engine,
     modules: &[Module],
+    graph: Option<&TargetExport>,
     taken: &Mutex<TakenNames>,
     request: &Request,
 ) -> Result<()> {
     let id = request.id;
     let planned = {
         let taken = taken.lock().unwrap_or_else(PoisonError::into_inner);
-        plan(&project.dir, modules, &taken, request)
+        plan(&project.dir, engine, modules, graph, &taken, request)
     };
     let result = planned.and_then(|plan| {
         if request.create {
             let files = create(project, engine, modules, request, &plan)?;
-            send(&Message::Created { id, files: &files })
+            let problem = add_modules(&project.dir, engine, graph, request, &plan)
+                .err()
+                .map(|error| {
+                    format!("The class was created, but its module was not added: {error:#}")
+                });
+            send(&Message::Created {
+                id,
+                files: &files,
+                problem,
+            })
         } else {
             send(&Message::Plan { id, plan: &plan })
         }
@@ -447,6 +484,7 @@ fn can_be_parent(found: &Found) -> bool {
 fn parent(found: &Found) -> Parent {
     Parent {
         name: found.symbol.name.clone(),
+        header: found.path.to_string(),
         base: found
             .symbol
             .type_name
@@ -630,6 +668,7 @@ fn common_parents(engine: &Engine) -> Vec<Parent> {
                 base: base.to_string(),
                 module: module.to_string(),
                 include: include.to_string(),
+                header: normalize(&source.join(header)),
                 description: description.to_string(),
                 is_exported: true,
                 ..Parent::default()
@@ -712,13 +751,42 @@ impl Parent {
         }
     }
 
-    fn modules(&self) -> Vec<&str> {
+    /// The modules it needs, each with one of its headers.
+    fn modules(&self, engine: &Engine) -> Vec<(&str, String)> {
+        let runtime = |module: &'static str, header: &str| {
+            let folder = engine.root.join("Engine/Source/Runtime").join(module);
+            (module, normalize(&folder.join("Public").join(header)))
+        };
         match self.kind {
-            ParentKind::Class => vec![&self.module],
-            ParentKind::Interface => vec!["CoreUObject"],
-            ParentKind::SlateWidget => vec!["Slate", "SlateCore"],
+            ParentKind::Class => vec![(self.module.as_str(), self.header.clone())],
+            ParentKind::Interface => vec![runtime("CoreUObject", "UObject/Interface.h")],
+            ParentKind::SlateWidget => vec![
+                runtime("SlateCore", "Widgets/SCompoundWidget.h"),
+                runtime("Slate", "SlateBasics.h"),
+            ],
             ParentKind::Empty => Vec::new(),
         }
+    }
+
+    /// Whether the class in `header`, relative to the project, can use them.
+    fn access(
+        &self,
+        project_dir: &Path,
+        engine: &Engine,
+        graph: Option<&TargetExport>,
+        header: &str,
+    ) -> Vec<(&str, Access)> {
+        let header = normalize(&project_dir.join(header));
+        // Read again each time, because `Build.cs` can change in between.
+        let mut modules = Modules::default();
+        self.modules(engine)
+            .into_iter()
+            .map(|(name, needed)| {
+                let access =
+                    missing_modules::access(&mut modules, graph, project_dir, &header, &needed);
+                (name, access)
+            })
+            .collect()
     }
 }
 
@@ -781,7 +849,9 @@ fn find_module<'a>(modules: &'a [Module], folder: &str) -> Result<(&'a Module, V
 
 fn plan(
     project_dir: &Path,
+    engine: &Engine,
     modules: &[Module],
+    graph: Option<&TargetExport>,
     taken: &TakenNames,
     request: &Request,
 ) -> Result<Plan> {
@@ -820,34 +890,23 @@ fn plan(
             parent.module.to_uppercase()
         ));
     }
-    let build_file = format!("{}.Build.cs", module.name);
-    if let Ok(rules) = fs::read(module.path.join(&build_file)) {
-        // C# has the comments and strings of C++. Unreal's own template names
-        // Slate in a comment.
-        let named: Vec<&[u8]> = Lexer::new(&rules)
-            .filter(|token| token.kind == TokenKind::String)
-            .filter_map(|token| rules.get(token.start..token.end))
-            .collect();
-        let missing: Vec<&str> = parent
-            .modules()
-            .into_iter()
-            .filter(|name| {
-                !name.is_empty()
-                    && *name != module.name
-                    && !named.contains(&format!("\"{name}\"").as_bytes())
-            })
-            .collect();
-        if !missing.is_empty() {
-            warnings.push(format!(
-                "{build_file} doesn't list {}. Add it if the build can't find the parent class.",
-                missing.join(" or ")
-            ));
+    let mut changes = Vec::new();
+    for (name, access) in parent.access(project_dir, engine, graph, &header) {
+        match access {
+            Access::Available => {}
+            Access::Addable(plan) => changes.push(format!("Will {}", plan.description)),
+            Access::Unavailable => warnings.push(format!(
+                "{}.Build.cs may need the module {name}, and Wu can't add it. \
+                 Add it if the build can't find the parent class.",
+                module.name
+            )),
         }
     }
     Ok(Plan {
         class_name,
         header,
         source,
+        changes,
         warnings,
     })
 }
@@ -889,6 +948,31 @@ fn create(
         created.push(CreatedFile { path, line, column });
     }
     Ok(created)
+}
+
+/// Adds the parent's modules to `Build.cs`, one at a time because they can go
+/// into the same list.
+fn add_modules(
+    project_dir: &Path,
+    engine: &Engine,
+    graph: Option<&TargetExport>,
+    request: &Request,
+    plan: &Plan,
+) -> Result<()> {
+    for _ in &plan.changes {
+        let next = request
+            .parent
+            .access(project_dir, engine, graph, &plan.header)
+            .into_iter()
+            .find_map(|(_, access)| match access {
+                Access::Addable(plan) => Some(plan),
+                Access::Available | Access::Unavailable => None,
+            });
+        if let Some(next) = next {
+            next.apply()?;
+        }
+    }
+    Ok(())
 }
 
 /// Fails rather than replace a file that appeared since the check.
@@ -1054,9 +1138,22 @@ mod tests {
         write("Game/Shooter.uproject", "{}");
         write(
             "Game/Source/Shooter/Shooter.Build.cs",
-            r#"PublicDependencyModuleNames.AddRange(new string[] { "Core", "Engine", "SlateCore" });
-            // PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });"#,
+            r#"public class Shooter : ModuleRules
+{
+	public Shooter(ReadOnlyTargetRules Target) : base(Target)
+	{
+		PublicDependencyModuleNames.AddRange(new string[] { "Core", "Engine" });
+		// PrivateDependencyModuleNames.AddRange(new string[] { "Slate", "SlateCore" });
+	}
+}
+"#,
         );
+        for module in ["Engine", "UMG", "Slate", "SlateCore"] {
+            write(
+                &format!("UE/Engine/Source/Runtime/{module}/{module}.Build.cs"),
+                "",
+            );
+        }
         write("Game/Source/Shooter/Public/Weapon.h", "");
         write("Game/Source/AnEditor/AnEditor.Build.cs", "");
         write("Game/Plugins/Loot/Source/Loot/Loot.Build.cs", "");
@@ -1108,7 +1205,9 @@ mod tests {
         fn plan(&self, request: &Request) -> Result<Plan> {
             plan(
                 &self.project.dir,
+                &self.engine,
                 &self.modules,
+                None,
                 &TakenNames::default(),
                 request,
             )
@@ -1194,14 +1293,29 @@ mod tests {
         };
         for name in ["Character", "HitResult"] {
             let request = request(name, "Source/Shooter", actor());
-            assert!(plan(&fixture.project.dir, &fixture.modules, &taken, &request).is_err());
+            assert!(
+                plan(
+                    &fixture.project.dir,
+                    &fixture.engine,
+                    &fixture.modules,
+                    None,
+                    &taken,
+                    &request
+                )
+                .is_err()
+            );
         }
     }
 
     #[test]
     fn writes_both_files() {
         let fixture = fixture();
-        let request = request("Door", "Source/Shooter/Public/Props", actor());
+        let engine_source = fixture.engine.root.join("Engine/Source/Runtime");
+        let parent = Parent {
+            header: normalize(&engine_source.join("Engine/Classes/GameFramework/Actor.h")),
+            ..actor()
+        };
+        let request = request("Door", "Source/Shooter/Public/Props", parent);
         let plan = fixture.plan(&request).unwrap();
         assert!(plan.warnings.is_empty());
         let created = create(
@@ -1258,33 +1372,76 @@ mod tests {
     }
 
     #[test]
-    fn warns_about_what_will_not_link() {
+    fn adds_the_modules_of_the_parent() {
         let fixture = fixture();
+        let engine_source = fixture.engine.root.join("Engine/Source/Runtime");
+        let build_file = fixture.project.dir.join("Source/Shooter/Shooter.Build.cs");
+        let before = fs::read_to_string(&build_file).unwrap();
         let widget = Parent {
             name: "UUserWidget".into(),
             module: "UMG".into(),
+            header: normalize(&engine_source.join("UMG/Public/Blueprint/UserWidget.h")),
             is_exported: true,
             ..Parent::default()
         };
-        let warnings = |parent: Parent| {
-            fixture
-                .plan(&request("Menu", "Source/Shooter", parent))
-                .unwrap()
-                .warnings
-        };
-        assert!(warnings(widget)[0].contains("doesn't list UMG"));
+        // Named in a comment only, as in Unreal's own template.
         let slate = Parent {
             kind: ParentKind::SlateWidget,
             ..Parent::default()
         };
-        assert!(warnings(slate)[0].contains("doesn't list Slate. "));
+        for (parent, folder, changes, added) in [
+            (
+                widget,
+                "Source/Shooter/Public",
+                &["Will add module UMG to Shooter.Build.cs"][..],
+                "{ \"Core\", \"Engine\", \"UMG\" }",
+            ),
+            (
+                slate,
+                "Source/Shooter/Private",
+                &[
+                    "Will add module SlateCore to Shooter.Build.cs",
+                    "Will add module Slate to Shooter.Build.cs",
+                ],
+                "Add(\"SlateCore\");\n\t\tPrivateDependencyModuleNames.Add(\"Slate\");",
+            ),
+        ] {
+            fs::write(&build_file, &before).unwrap();
+            let request = request("Menu", folder, parent);
+            let plan = fixture.plan(&request).unwrap();
+            assert_eq!(plan.changes, changes);
+            assert!(plan.warnings.is_empty());
+            assert_eq!(fs::read_to_string(&build_file).unwrap(), before);
+            add_modules(&fixture.project.dir, &fixture.engine, None, &request, &plan).unwrap();
+            let after = fs::read_to_string(&build_file).unwrap();
+            assert!(after.contains(added), "{after}");
+            assert!(fixture.plan(&request).unwrap().changes.is_empty());
+        }
+    }
+
+    #[test]
+    fn warns_about_what_will_not_link() {
+        let fixture = fixture();
         let hidden = Parent {
             name: "ULoot".into(),
             module: "Loot".into(),
+            header: normalize(
+                &fixture
+                    .project
+                    .dir
+                    .join("Plugins/Loot/Source/Loot/Public/L.h"),
+            ),
             in_project: true,
             ..Parent::default()
         };
-        assert!(warnings(hidden)[0].contains("LOOT_API"));
+        let mut editor = request("Menu", "Source/AnEditor", hidden);
+        let plan = fixture.plan(&editor).unwrap();
+        assert!(plan.warnings[0].contains("LOOT_API"));
+        // That Build.cs has no constructor to add a module to.
+        assert!(plan.warnings[1].contains("AnEditor.Build.cs may need the module Loot"));
+        assert!(plan.changes.is_empty());
+        editor.folder = "Source/Shooter".into();
+        assert_eq!(fixture.plan(&editor).unwrap().changes.len(), 1);
     }
 
     #[test]

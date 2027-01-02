@@ -26,21 +26,40 @@ use ui::{
     prelude::*,
 };
 use ui_input::{ErasedEditorEvent, InputField};
-use util::rel_path::RelPath;
+use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
     ModalView, OpenOptions, OpenVisible, Workspace,
     notifications::{DetachAndPromptErr as _, NotifyResultExt as _},
 };
-use wu_actions::unreal::NewClass;
+use wu_actions::unreal::{NewClass, RefreshProject};
 
 const HELPER_NAME: &str = "wu-unreal";
 /// The extension's language server, whose settings name the helper's path.
 const LANGUAGE_SERVER_NAME: &str = "unreal-ls";
+/// Answered by `wu-unreal clangd`, which wu runs in place of clangd.
+const REFRESH_COMMAND: &str = "wu-unreal.refresh";
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace.register_action(|workspace, action: &NewClass, window, cx| {
             open(workspace, action, window, cx).notify_err(workspace, cx);
+        });
+        workspace.register_action(|workspace, _: &RefreshProject, window, cx| {
+            match refresh(workspace.project(), &[], cx) {
+                Some(refreshed) => refreshed.detach_and_prompt_err(
+                    &t!("Could not refresh the Unreal project"),
+                    window,
+                    cx,
+                    |_, _, _| None,
+                ),
+                None => {
+                    Err::<(), _>(anyhow::anyhow!(t!(
+                        "No C++ language server from wu-unreal is running. Open a C++ file of \
+                         the project first."
+                    )))
+                    .notify_err(workspace, cx);
+                }
+            }
         });
     })
     .detach();
@@ -83,6 +102,46 @@ fn open(
         NewClassModal::new(weak_workspace, helper, window, cx)
     });
     Ok(())
+}
+
+/// Asks each running `wu-unreal clangd` to refresh its project, and returns once
+/// they have started. Does nothing if they have already seen all of `files`.
+/// `None` when there are none.
+fn refresh(project: &Entity<Project>, files: &[PathBuf], cx: &mut App) -> Option<Task<Result<()>>> {
+    let lsp_store = project.read(cx).lsp_store();
+    let servers: Vec<_> = lsp_store
+        .read(cx)
+        .language_server_statuses()
+        .map(|(id, _)| id)
+        .filter(|id| {
+            lsp_store
+                .read(cx)
+                .language_server_for_id(*id)
+                .and_then(|server| server.capabilities().execute_command_provider)
+                .is_some_and(|provider| {
+                    provider.commands.iter().any(|name| name == REFRESH_COMMAND)
+                })
+        })
+        .collect();
+    if servers.is_empty() {
+        return None;
+    }
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|file| file.to_string_lossy().into())
+        .collect();
+    let requests = lsp_store.update(cx, |lsp_store, cx| {
+        servers
+            .into_iter()
+            .map(|id| {
+                lsp_store.execute_lsp_command(id, REFRESH_COMMAND.to_string(), files.clone(), cx)
+            })
+            .collect::<Vec<_>>()
+    });
+    Some(cx.background_spawn(async move {
+        futures::future::try_join_all(requests).await?;
+        Ok(())
+    }))
 }
 
 /// The nearest `.uproject` file above `folder`, or the first at the top of any
@@ -264,8 +323,15 @@ impl NewClassModal {
                 self.is_creating = false;
                 self.outcome = Outcome::Rejected(message);
             }
-            Message::Created { id, files } if id == self.last_request => {
+            Message::Created { id, files, problem } if id == self.last_request => {
                 self.open_files(files, window, cx);
+                if let Some(problem) = problem {
+                    self.workspace
+                        .update(cx, |workspace, cx| {
+                            Err::<(), _>(anyhow::anyhow!(problem)).notify_err(workspace, cx);
+                        })
+                        .ok();
+                }
                 cx.emit(DismissEvent);
             }
             // Answers to a name or folder that has changed since.
@@ -286,6 +352,7 @@ impl NewClassModal {
     }
 
     fn open_files(&self, files: Vec<CreatedFile>, window: &mut Window, cx: &mut Context<Self>) {
+        let created: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
         self.workspace
             .update(cx, |_, cx| {
                 cx.spawn_in(window, async move |workspace, cx| {
@@ -307,6 +374,14 @@ impl NewClassModal {
                                 editor.go_to_singleton_buffer_point(point, window, cx);
                             })?;
                         }
+                    }
+                    // Until Unreal generates the class's header, clangd reports
+                    // errors all over it.
+                    let refreshed = workspace.update(cx, |workspace, cx| {
+                        refresh(workspace.project(), &created, cx)
+                    })?;
+                    if let Some(refreshed) = refreshed {
+                        refreshed.await.log_err();
                     }
                     anyhow::Ok(())
                 })
@@ -583,6 +658,11 @@ impl NewClassModal {
                         line(plan.source.clone(), Color::Muted),
                     ]
                     .into_iter()
+                    .chain(
+                        plan.changes
+                            .iter()
+                            .map(|change| line(change.clone(), Color::Muted)),
+                    )
                     .chain(
                         plan.warnings
                             .iter()

@@ -110,6 +110,12 @@ this work.
   language server is told what unsaved C# files hold.
 - **clangd rereads its compile database at most every 5 seconds**, so a refresh
   waits that long before telling clangd to compile the open files again.
+- **`GenerateClangDatabase` makes the next build compile everything**, because in an
+  installed engine it rewrites the normal build's response files. For a class that
+  was added, a refresh only runs `-Mode=UnrealHeaderTool`, and clangd borrows the
+  compile command of a file nearby.
+- **clangd does not notice a missing header that appears later.** It looks again when
+  any open file is saved, so a refresh ends by sending it a `didSave`.
 - **Windows cannot replace a mapped file.** Each saved index gets a new name, and
   older ones are deleted once nothing has them open.
 - **tree-sitter was tried for the index.** It ran at 7 MB/s and failed to parse
