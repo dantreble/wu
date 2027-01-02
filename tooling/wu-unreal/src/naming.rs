@@ -7,7 +7,7 @@ use crate::code_index::scanner::{
     matching_bracket_backwards, tokenize,
 };
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The clang-tidy check that reports the other names.
 pub const TIDY_CHECK: &str = "readability-identifier-naming";
@@ -33,17 +33,29 @@ const WITHOUT_TYPE_NAME: &[&str] = &["static_cast", "const_cast", "reinterpret_c
 /// Folders whose code is not the project's own.
 const SKIPPED_FOLDERS: &[&str] = &["ThirdParty", "Intermediate"];
 
-/// The `.clangd` rule that turns the check on.
-pub fn clangd_config() -> String {
+/// The `.clangd` rule that turns the check on for the project at `project_dir`.
+pub fn clangd_config(project_dir: &Path) -> String {
     const VARIABLE: &str = "([A-Z]|b[A-Z0-9]|_)[A-Za-z0-9_]*|[a-z]";
-    const FUNCTION: &str = "([A-Z]|_)[A-Za-z0-9_]*|begin|end|rbegin|rend|size|data|swap|get|main";
+    const FUNCTION: &str =
+        "([A-Z]|_|exec[A-Z])[A-Za-z0-9_]*|begin|end|rbegin|rend|size|data|swap|get|main";
     const TYPE: &str = "([UAFTSIEC][A-Z0-9]|_|[A-Z]_)[A-Za-z0-9_]*";
     const ENUM: &str = "(E[A-Z0-9]|_|[A-Z]_)[A-Za-z0-9_]*";
     const OTHER: &str = "([A-Z]|_)[A-Za-z0-9_]*";
     let mut config = format!(
         "---\n# Unreal's naming conventions. `wu-unreal setup --naming-warnings off` removes this.\n\
-         If:\n  PathExclude: .*/({})/.*\nDiagnostics:\n  ClangTidy:\n    Add: {TIDY_CHECK}\n    CheckOptions:\n",
-        SKIPPED_FOLDERS.join("|")
+         If:\n  PathExclude:\n    - .*/({})/.*\n{}Diagnostics:\n  ClangTidy:\n    Add: {TIDY_CHECK}\n    CheckOptions:\n",
+        SKIPPED_FOLDERS.join("|"),
+        bought_plugins(&project_dir.join("Plugins"), 5)
+            .iter()
+            .filter_map(|folder| folder.strip_prefix(project_dir).ok())
+            .map(|folder| {
+                let folder = folder.to_string_lossy().replace('\\', "/");
+                format!(
+                    "    - '(.*/)?{}/.*'\n",
+                    regex_literal(&folder).replace('\'', "''")
+                )
+            })
+            .collect::<String>()
     );
     for (kind, accepted, prefix) in [
         ("Variable", VARIABLE, ""),
@@ -73,15 +85,94 @@ pub fn clangd_config() -> String {
     config
 }
 
+/// `text` as a regular expression that matches only itself.
+pub fn regex_literal(text: &str) -> String {
+    let mut pattern = String::new();
+    for character in text.chars() {
+        if r".+*?()[]{}^$|\".contains(character) {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern
+}
+
+/// Folders of the plugins under `folder` that came from Epic's store.
+fn bought_plugins(folder: &Path, depth: usize) -> Vec<PathBuf> {
+    let Some(Ok(entries)) = (depth > 0).then(|| std::fs::read_dir(folder)) else {
+        return Vec::new();
+    };
+    let paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    if let Some(descriptor) = paths.iter().find(|path| is_plugin_descriptor(path)) {
+        return if is_bought(descriptor) {
+            vec![folder.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut found: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| path.is_dir())
+        .flat_map(|path| bought_plugins(path, depth - 1))
+        .collect();
+    found.sort();
+    found
+}
+
+fn is_plugin_descriptor(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("uplugin"))
+}
+
+/// The launcher marks what it installs, and plugins copied by hand often still
+/// have their address in the store.
+fn is_bought(descriptor: &Path) -> bool {
+    let Ok(contents) = std::fs::read_to_string(descriptor) else {
+        return false;
+    };
+    let Ok(descriptor) =
+        serde_json_lenient::from_str::<Value>(contents.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    let has_address = |key: &str| {
+        descriptor
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|address| !address.is_empty())
+    };
+    descriptor.get("Installed") == Some(&json!(true))
+        || has_address("MarketplaceURL")
+        || has_address("FabURL")
+}
+
+fn is_in_bought_plugin(project_dir: &Path, path: &str) -> bool {
+    Path::new(path)
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| *folder != project_dir)
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .find_map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| is_plugin_descriptor(path))
+        })
+        .is_some_and(|descriptor| is_bought(&descriptor))
+}
+
 /// Whether the project at `project_dir` warns about names in the file at `path`.
 pub fn is_checked(project_dir: &Path, path: &str) -> bool {
     let project = crate::code_index::normalize(project_dir);
     crate::code_index::is_under(path, &project)
-        && !path
-            .split('/')
-            .any(|folder| SKIPPED_FOLDERS.contains(&folder))
+        && !path.split('/').any(|folder| {
+            SKIPPED_FOLDERS
+                .iter()
+                .any(|skipped| folder.eq_ignore_ascii_case(skipped))
+        })
         && std::fs::read_to_string(project_dir.join(".clangd"))
             .is_ok_and(|config| config.contains(TIDY_CHECK))
+        && !is_in_bought_plugin(Path::new(&project), path)
 }
 
 /// A boolean whose name lacks the `b`.
@@ -193,14 +284,33 @@ pub fn misnamed_booleans(source: &str) -> Vec<BooleanName> {
     found
 }
 
+/// Whether clang-tidy reports a name that is not in the text there. `GENERATED_BODY()`
+/// gets such a report for every function that Blueprints can call.
+fn is_made_by_macro(diagnostic: &Value) -> bool {
+    let column = |end: &str| {
+        diagnostic
+            .pointer(&format!("/range/{end}/character"))?
+            .as_u64()
+    };
+    let name = diagnostic
+        .get("message")
+        .and_then(Value::as_str)
+        .and_then(|message| message.split('\'').nth(1));
+    let (Some(name), Some(start), Some(end)) = (name, column("start"), column("end")) else {
+        return false;
+    };
+    end.checked_sub(start) != Some(name.encode_utf16().count() as u64)
+}
+
 /// Adds the booleans to clangd's diagnostics for the same text.
 pub fn add_diagnostics(diagnostics: &mut Vec<Value>, booleans: &[BooleanName]) {
     // clang-tidy would only ask for a capital letter.
     diagnostics.retain(|diagnostic| {
         diagnostic.get("code").and_then(Value::as_str) != Some(TIDY_CHECK)
-            || !booleans
-                .iter()
-                .any(|boolean| diagnostic.get("range") == Some(&boolean.range()))
+            || !is_made_by_macro(diagnostic)
+                && !booleans
+                    .iter()
+                    .any(|boolean| diagnostic.get("range") == Some(&boolean.range()))
     });
     diagnostics.extend(booleans.iter().map(BooleanName::diagnostic));
 }
@@ -274,7 +384,7 @@ pub struct Suggestion {
 }
 
 impl Suggestion {
-    /// The first name that is not `taken`.
+    /// The first name that is not taken.
     pub fn name(&self, is_taken: impl Fn(&str) -> bool) -> String {
         let finished = |words: &str| {
             if self.is_boolean {
@@ -408,7 +518,12 @@ fn suggest_for(tokens: &[Token], source: &[u8]) -> Suggestion {
         Suggestion::default()
     };
     let suggestion = |words: &str, owner: String, is_boolean: bool| Suggestion {
-        words: capitalized(words),
+        // `Range.X`
+        words: if words.len() == 1 {
+            format!("{owner}{}", capitalized(words))
+        } else {
+            capitalized(words)
+        },
         owner,
         is_boolean,
         type_from: Some(name_token.start),
@@ -484,6 +599,8 @@ fn suggest_for(tokens: &[Token], source: &[u8]) -> Suggestion {
         "Find",
         "Make",
         "Create",
+        "Calculate",
+        "Compute",
         "Load",
         "K2_Get",
     ]
@@ -650,6 +767,8 @@ mod tests {
             ("&Door", "Door"),
             ("Speed * 2", "Value"),
             ("-1", "Value"),
+            ("StackRange.X", "StackRangeX"),
+            ("CalculateValue()", "Value"),
             ("TEXT(\"a\")", "Text"),
             ("Health <= 0 && !bDead", "bResult"),
             ("Health > 0 ? A : B", "Value"),
@@ -718,6 +837,51 @@ mod tests {
         let mut diagnostics = vec![report(5, 9), report(12, 14)];
         add_diagnostics(&mut diagnostics, &booleans);
         assert_eq!(diagnostics, [report(12, 14), booleans[0].diagnostic()]);
+    }
+
+    #[test]
+    fn leaves_out_bought_plugins() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for (plugin, descriptor) in [
+            ("Mine", r#"{"Installed": false, "MarketplaceURL": ""}"#),
+            ("Store/A+B", r#"{"Installed": true}"#),
+            ("Copied", "\u{feff}{\"MarketplaceURL\": \"com.epicgames\",}"),
+        ] {
+            let folder = root.join("Plugins").join(plugin);
+            std::fs::create_dir_all(folder.join("Source")).unwrap();
+            std::fs::write(folder.join("X.uplugin"), descriptor).unwrap();
+        }
+        let config = clangd_config(root);
+        assert!(config.contains("'(.*/)?Plugins/Copied/.*'\n"), "{config}");
+        assert!(config.contains(r"'(.*/)?Plugins/Store/A\+B/.*'"));
+        assert!(!config.contains("Mine"));
+
+        std::fs::write(root.join(".clangd"), config).unwrap();
+        let is_checked =
+            |path: &str| is_checked(root, &crate::code_index::normalize(&root.join(path)));
+        assert!(is_checked("Source/Game/A.h"));
+        assert!(!is_checked("Source/thirdparty/A.h"));
+        assert!(is_checked("Plugins/Mine/Source/A.h"));
+        assert!(!is_checked("Plugins/Store/A+B/Source/A.h"));
+        assert!(!is_checked("Plugins/Copied/Source/A.h"));
+    }
+
+    #[test]
+    fn names_made_by_macros_are_not_reported() {
+        let report = |name: &str, end: u32| {
+            json!({
+                "code": TIDY_CHECK,
+                "message": format!("Invalid case style for method '{name}' (fix available)"),
+                "range": {
+                    "start": { "line": 3, "character": 1 },
+                    "end": { "line": 3, "character": end },
+                },
+            })
+        };
+        let mut diagnostics = vec![report("spawn", 15), report("health", 7)];
+        add_diagnostics(&mut diagnostics, &[]);
+        assert_eq!(diagnostics, [report("health", 7)]);
     }
 
     #[test]

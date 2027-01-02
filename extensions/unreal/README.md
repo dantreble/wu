@@ -362,6 +362,8 @@ offers a redirect for a `UPROPERTY`.
 
 - The task `UE: Turn off naming warnings`, or `wu-unreal setup --naming-warnings off`,
   turns them off for the project, and later setups keep that.
+- Plugins from Epic's store are left out: those with `"Installed": true` or a
+  `MarketplaceURL` in their `.uplugin`. Run setup again after adding one.
 - Single letters such as `i`, code in `ThirdParty` folders and names made by macros are
   accepted. `// NOLINT` accepts the names on one line.
 - A prefix is only checked for being there: `FDoor` for an actor is left to

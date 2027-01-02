@@ -1012,13 +1012,7 @@ fn skip_background_index(config: &Path, engine_root: &Path) -> Result<()> {
         .join("Engine")
         .to_string_lossy()
         .replace('\\', "/");
-    let mut pattern = String::new();
-    for character in engine.chars() {
-        if ".+*?()[]{}^$|".contains(character) {
-            pattern.push('\\');
-        }
-        pattern.push(character);
-    }
+    let pattern = naming::regex_literal(&engine);
     let rule = format!(
         "--- # wu-unreal: indexed as merged files\nIf:\n  PathMatch: '{}/.*'\nIndex:\n  Background: Skip\n",
         pattern.replace('\'', "''")
@@ -1081,7 +1075,7 @@ fn write_clangd_config(project_dir: &Path, naming_warnings: Option<Switch>) -> R
     } else if has_own_naming_rules(project_dir) {
         String::new()
     } else {
-        naming::clangd_config()
+        naming::clangd_config(project_dir)
     };
     let contents = format!(
         "{CLANGD_MARKER} Delete this line to keep your own edits.\n{}{naming}",

@@ -75,7 +75,10 @@ impl Variable {
                 if expression.is_some() {
                     return None;
                 }
-                expression = Some((range, new_text.trim().is_empty()));
+                // Formatting can take in the spaces on both sides.
+                let start = range.start + old_text.len() - old_text.trim_start().len();
+                let trimmed = start..start + old_text.trim().len();
+                expression = Some((trimmed, new_text.trim().is_empty()));
             }
         }
         let (statement, before_name, after_name) = declaration?;
@@ -384,6 +387,21 @@ mod tests {
             )
             .as_deref(),
             Some("if (C) {  int (*Name)(int) = A(); B(Name); }")
+        );
+    }
+
+    #[test]
+    fn keeps_spaces_around_the_expression() {
+        assert_eq!(
+            extracted(
+                "{\n\tif (A &&  B[1].C) {}\n}",
+                &[
+                    ("\n\t", "\n  auto placeholder = B[1];\n  "),
+                    ("  B[1]", " placeholder")
+                ]
+            )
+            .as_deref(),
+            Some("{\n\tauto Name = B[1];\n\tif (A &&  Name.C) {}\n}")
         );
     }
 
