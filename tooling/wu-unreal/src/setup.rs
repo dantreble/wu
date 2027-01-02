@@ -156,7 +156,7 @@ fn update_compile_database(
         None
     };
     if let Some(clangd) = &clangd {
-        scope_marker.push_str("\nshared-pch ");
+        scope_marker.push_str("\nshared-pch-2 ");
         scope_marker.push_str(&shared_pch::clangd_identity(clangd)?);
     }
     let previous_scope = fs::read_to_string(&scope_file).unwrap_or_default();

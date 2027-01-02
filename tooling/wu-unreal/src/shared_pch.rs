@@ -142,26 +142,67 @@ fn is_module_specific(name: &str) -> bool {
     name.ends_with("_API") || name.ends_with("_NAME")
 }
 
-fn read_macros(definitions: &[String]) -> Result<BTreeMap<String, String>> {
+/// The macros that are defined once every file in `definitions` is included, or
+/// `None` if not all of them can be read.
+fn read_macros(definitions: &[String]) -> Result<Option<BTreeMap<String, String>>> {
+    let folders: Vec<&Path> = definitions
+        .iter()
+        .filter_map(|path| Path::new(path).parent())
+        .collect();
     let mut macros = BTreeMap::new();
+    let mut seen = HashSet::new();
     for path in definitions {
-        for line in read_lines(Path::new(path))? {
-            if let Some(definition) = line.strip_prefix("#define ") {
-                let (name, value) = definition
-                    .split_once(char::is_whitespace)
-                    .unwrap_or((definition, ""));
-                macros.insert(name.to_string(), value.trim().to_string());
-            } else if let Some(name) = line.strip_prefix("#undef ") {
-                macros.remove(name.trim());
+        if !add_macros(Path::new(path), &folders, &mut seen, &mut macros)? {
+            return Ok(None);
+        }
+    }
+    // Shared headers do not compile without one of these.
+    let has_build_type = macros.keys().any(|name| name.starts_with("UE_BUILD_"));
+    Ok(has_build_type.then_some(macros))
+}
+
+fn add_macros(
+    path: &Path,
+    folders: &[&Path],
+    seen: &mut HashSet<PathBuf>,
+    macros: &mut BTreeMap<String, String>,
+) -> Result<bool> {
+    if !seen.insert(path.to_path_buf()) {
+        return Ok(true);
+    }
+    for line in read_lines(path)? {
+        if let Some(definition) = line.strip_prefix("#define ") {
+            let (name, value) = definition
+                .split_once(char::is_whitespace)
+                .unwrap_or((definition, ""));
+            macros.insert(name.to_string(), value.trim().to_string());
+        } else if let Some(name) = line.strip_prefix("#undef ") {
+            macros.remove(name.trim());
+        } else if let Some(name) = line.strip_prefix("#include ").map(unquote)
+            && name.starts_with("SharedDefinitions.")
+        {
+            // Once the project was built, a module's own file holds only what
+            // differs from these, which are in the shared header's folder.
+            let Some(shared) = path
+                .parent()
+                .iter()
+                .chain(folders)
+                .map(|folder| folder.join(name))
+                .find(|path| path.is_file())
+            else {
+                return Ok(false);
+            };
+            if !add_macros(&shared, folders, seen, macros)? {
+                return Ok(false);
             }
         }
     }
-    Ok(macros)
+    Ok(true)
 }
 
 fn group_files(entries: &[Value]) -> Result<Vec<Group>> {
     let mut groups: Vec<Group> = Vec::new();
-    let mut macros_of: HashMap<Vec<String>, BTreeMap<String, String>> = HashMap::new();
+    let mut macros_of: HashMap<Vec<String>, Option<BTreeMap<String, String>>> = HashMap::new();
     let mut seen = HashSet::new();
     for entry in entries {
         let Some(file) = ResponseFile::read(entry)? else {
@@ -173,7 +214,7 @@ fn group_files(entries: &[Value]) -> Result<Vec<Group>> {
         if !macros_of.contains_key(&file.definitions) {
             macros_of.insert(file.definitions.clone(), read_macros(&file.definitions)?);
         }
-        let Some(macros) = macros_of.get(&file.definitions) else {
+        let Some(Some(macros)) = macros_of.get(&file.definitions) else {
             continue;
         };
         match groups.iter_mut().find(|group| group.accepts(&file, macros)) {
@@ -376,7 +417,7 @@ mod tests {
             let definitions_file = root.join(format!("{name}.Definitions.h"));
             fs::write(
                 &definitions_file,
-                format!("#pragma once\n#define UE_MODULE_NAME \"{name}\"\n{definitions}"),
+                format!("#pragma once\n#define UE_MODULE_NAME \"{name}\"\n#define UE_BUILD_DEVELOPMENT 1\n{definitions}"),
             )
             .unwrap();
             for index in 0..files {
@@ -438,7 +479,7 @@ mod tests {
         let header = Path::new(&game).with_extension("h");
         assert_eq!(
             fs::read_to_string(&header).unwrap(),
-            "#pragma once\n#define WITH_EDITOR 1\n#include \"UE/UnrealEdSharedPCH.h\"\n"
+            "#pragma once\n#define UE_BUILD_DEVELOPMENT 1\n#define WITH_EDITOR 1\n#include \"UE/UnrealEdSharedPCH.h\"\n"
         );
         assert_eq!(
             read_lines(&header.with_extension("rsp")).unwrap(),
@@ -452,6 +493,51 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(output.join(DATABASE_FILE)).unwrap()).unwrap();
         assert_eq!(database.len(), 2);
         assert_eq!(database[0]["output"], json!(game));
+    }
+
+    #[test]
+    fn modules_of_a_built_project_share_a_header() {
+        let mut fixture = Fixture::new();
+        fixture.add_module("Pack", 4, "/std:c++20", "#define WITH_EDITOR 1\n");
+        fixture.add_module("Built", 1, "/std:c++20", "");
+        fixture.add_module("Lost", 1, "/std:c++20", "");
+        let root = fixture.dir.path();
+        let shared = root.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::write(
+            shared.join("SharedDefinitions.UnrealEd.h"),
+            "#define UE_BUILD_DEVELOPMENT 1\n#define WITH_EDITOR 1\n#define BUILT_API\n",
+        )
+        .unwrap();
+        fs::write(
+            shared.join("SharedPCH.UnrealEd.h"),
+            "#include \"SharedDefinitions.UnrealEd.h\"\n#include \"UnrealEdSharedPCH.h\"\n",
+        )
+        .unwrap();
+        let definitions = "#pragma once\n#include \"SharedDefinitions.UnrealEd.h\"\n#undef BUILT_API\n#define BUILT_API DLLEXPORT\n";
+        for name in ["Built", "Lost"] {
+            fs::write(root.join(format!("{name}.Definitions.h")), definitions).unwrap();
+        }
+        let response_file = root.join("Built0.rsp");
+        let mut lines = read_lines(&response_file).unwrap();
+        lines.insert(
+            2,
+            format!("/FI\"{}\"", shared.join("SharedPCH.UnrealEd.h").display()),
+        );
+        fs::write(&response_file, lines.join("\n")).unwrap();
+
+        let output = root.join("prepared");
+        let clangd = root.join("clangd");
+        fs::write(&clangd, "").unwrap();
+        add_to_files(&fixture.entries, &output, &clangd).unwrap();
+
+        let header = fixture.prepared_header("Pack0.rsp").unwrap();
+        assert_eq!(fixture.prepared_header("Built0.rsp").unwrap(), header);
+        assert_eq!(fixture.prepared_header("Lost0.rsp"), None);
+        assert_eq!(
+            fs::read_to_string(Path::new(&header).with_extension("h")).unwrap(),
+            "#pragma once\n#define UE_BUILD_DEVELOPMENT 1\n#define WITH_EDITOR 1\n#include \"UE/UnrealEdSharedPCH.h\"\n"
+        );
     }
 
     #[test]
