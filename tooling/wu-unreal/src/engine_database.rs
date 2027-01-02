@@ -29,6 +29,9 @@ const OTHER_PLATFORM_DIRECTORIES: &[&str] = &[
     "visionos",
 ];
 
+/// Where [`add_precompiled_headers`] writes, in the compile database folder.
+pub const PRECOMPILED_HEADERS_DIR: &str = "precompiled-headers";
+
 /// UnrealBuildTool's default size for a unity file (`NumIncludedBytesPerUnityCPP`).
 const UNITY_FILE_BYTES: u64 = 384 * 1024;
 
@@ -103,7 +106,7 @@ fn clangd_flags(compiler: &str) -> Vec<String> {
 }
 
 /// `"cl.exe" @"file.rsp"` → (`"cl.exe"`, `file.rsp`). A source file may follow.
-fn split_command(command: &str) -> Option<(String, PathBuf)> {
+pub(crate) fn split_command(command: &str) -> Option<(String, PathBuf)> {
     let (compiler, rest) = command.split_once(" @")?;
     let rest = rest.trim();
     let response_file = match rest.strip_prefix('"') {
@@ -113,11 +116,11 @@ fn split_command(command: &str) -> Option<(String, PathBuf)> {
     Some((compiler.trim().to_string(), PathBuf::from(response_file)))
 }
 
-fn unquote(text: &str) -> &str {
+pub(crate) fn unquote(text: &str) -> &str {
     text.trim().trim_matches('"')
 }
 
-fn read_lines(path: &Path) -> Result<Vec<String>> {
+pub(crate) fn read_lines(path: &Path) -> Result<Vec<String>> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(contents
@@ -129,7 +132,7 @@ fn read_lines(path: &Path) -> Result<Vec<String>> {
 }
 
 /// Flags naming the project file's own source, outputs or precompiled header.
-fn is_per_file_flag(line: &str) -> bool {
+pub(crate) fn is_per_file_flag(line: &str) -> bool {
     line.starts_with('"')
         || [
             "/Fo",
@@ -909,7 +912,7 @@ fn precompiled_header_dependencies<'a>(
     found
 }
 
-fn forward_slashes(path: &Path) -> String {
+pub(crate) fn forward_slashes(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 

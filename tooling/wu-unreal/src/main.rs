@@ -23,6 +23,7 @@ mod project;
 mod property_redirects;
 mod setup;
 mod shader_server;
+mod shared_pch;
 mod specifiers;
 
 use anyhow::Result;

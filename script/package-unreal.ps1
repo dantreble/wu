@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory)][string]$HelperTargetDir,
     # Built by `wu: install dev extension` or the extension_cli crate.
     [Parameter(Mandatory)][string]$ExtensionWasm,
-    [Parameter(Mandatory)][string]$OutputDir
+    [Parameter(Mandatory)][string]$OutputDir,
+    # The `bin`, `lib` and license of our own clangd, see tooling/clangd/README.md.
+    [Parameter(Mandatory)][string]$ClangdDir
 )
 $ErrorActionPreference = "Stop"
 
@@ -26,6 +28,7 @@ Copy-Item "$TargetDir\release\conpty.dll" $package
 Copy-Item "$TargetDir\release\OpenConsole.exe" "$package\x64"
 Copy-Item "$TargetDir\release\cli.exe" "$package\bin\wu.exe"
 Copy-Item "$HelperTargetDir\release\wu-unreal.exe" "$package\bin"
+Copy-Item $ClangdDir "$package\bin\clangd" -Recurse
 
 $extension = "$workspace\extensions\unreal"
 Copy-Item "$extension\extension.toml", "$extension\README.md" "$package\extension"

@@ -16,6 +16,8 @@ covers using it.
 | Opening a usage from Wu's results | `open_blueprint_usage` in `crates/editor/src/lsp_ext.rs`, then `WuBlueprintOpener.cpp` in the plugin |
 | New Unreal Class dialog; its files and class list come from the helper's `new-class` command | `crates/unreal_ui`, `tooling/wu-unreal/src/new_class.rs` |
 | Unreal Editor plugin, embedded in the helper | `tooling/wu-unreal/unreal-plugin` |
+| Our own clangd: patches, building, what to ship | `tooling/clangd` |
+| Headers that it prepares for all files | `tooling/wu-unreal/src/shared_pch.rs` |
 | Extension | `extensions/unreal` |
 | Zip for PCs without Rust | `script/package-unreal.ps1`, `tooling/wu-unreal/package` |
 | `language_servers_for_folders` setting | `crates/project/src/lsp_store.rs` |
@@ -69,6 +71,12 @@ this work.
 - **`GenerateClangDatabase` always passes `-NoPCH`.** `add_precompiled_headers`
   repeats UnrealBuildTool's choice of header from `modules.json`, and uses the
   header's source because the wrappers exist only after a build.
+- **clangd shows no errors for a file whose precompiled header fails to load.** After
+  changing the patches in `tooling/clangd`, open a file with a mistake in it while the
+  prepared header is missing, cut short and out of date.
+- **A killed clangd leaves over 100 MB per open file in the temporary folder.** Scripts
+  should send `shutdown` and `exit`. `clangd_proxy/temporary_files.rs` cleans up after
+  the clangd it starts.
 - **Some engine modules do not compile merged.** clangd's log then says
   `Failed to compile ...Module.<Name>...`. If each file compiles alone, add the module
   to `UNMERGED_MODULES` in `engine_database.rs`. `CQTest` is the only one among the

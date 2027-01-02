@@ -10,6 +10,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Add a dialog that creates an Unreal Engine class from a common parent or any class in the engine.
 - Index new Unreal projects and their engine in about a minute, without compiling every file.
 - Fix false errors in Unreal game and plugin code that relies on the precompiled header.
+- Load Unreal C++ files several times faster and use less memory on Windows when the helper is installed with its own clangd.
 - Add the module, and the plugin if needed, to an Unreal project along with a missing include.
 - Leave Unreal's generated `.gen.cpp` and `.generated.h` files out of Find All References.
 - List the Blueprints that use a C++ class, function or property in Find All References for Unreal Engine projects.
