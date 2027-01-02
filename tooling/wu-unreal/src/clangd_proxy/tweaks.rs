@@ -159,6 +159,9 @@ impl Proxy {
                 },
             };
             let has_format_file = has_format_file(Path::new(&path));
+            if !has_format_file && let Some(edits) = edits.as_array_mut() {
+                leave_out_formatting(&text, edits);
+            }
             match tweak.kind {
                 TweakKind::ExtractVariable => {
                     let list = edits.as_array().map_or(&[][..], Vec::as_slice);
@@ -277,21 +280,30 @@ fn put_pointers_by_type(text: &str, edit: &mut Value) {
     edit["newText"] = json!(type_name);
 }
 
-/// Undoes what LLVM's style does to the code that clangd's edits go between, and
-/// indents new lines like that code.
-fn keep_formatting(text: &str, edits: &mut Vec<Value>) {
-    edits.retain_mut(|edit| {
+/// Drops the edits that only apply LLVM's style to other code. It also wraps long
+/// comments, strings and macros, which adds and removes `//`, `"` and `\`.
+fn leave_out_formatting(text: &str, edits: &mut Vec<Value>) {
+    let is_formatting = |code: &str| {
+        code.chars()
+            .all(|character| character.is_whitespace() || "/*\"\\".contains(character))
+    };
+    edits.retain(|edit| {
         let old = range_of(text, edit).and_then(|range| text.get(range));
         let new = edit.get("newText").and_then(Value::as_str);
-        let (Some(old), Some(new)) = (old, new) else {
-            return true;
-        };
-        if old.trim().is_empty() && new.trim().is_empty() {
-            return false;
-        }
-        edit["newText"] = json!(with_formatting_of(old, new, text.contains("\n\t")));
-        true
+        !(old.is_some_and(is_formatting) && new.is_some_and(is_formatting))
     });
+}
+
+/// Keeps the spaces around the code that clangd's edits change, and indents new
+/// lines like that code.
+fn keep_formatting(text: &str, edits: &mut [Value]) {
+    for edit in edits {
+        let old = range_of(text, edit).and_then(|range| text.get(range));
+        let new = edit.get("newText").and_then(Value::as_str);
+        if let (Some(old), Some(new)) = (old, new) {
+            edit["newText"] = json!(with_formatting_of(old, new, text.contains("\n\t")));
+        }
+    }
 }
 
 fn with_formatting_of(old: &str, new: &str, uses_tabs: bool) -> String {
@@ -531,6 +543,7 @@ mod tests {
             replace("\n\n\t", "\n\n        "),
         ];
         edits[2] = replace(" B", "\n            C");
+        leave_out_formatting(text, &mut edits);
         keep_formatting(text, &mut edits);
         let new_texts: Vec<_> = edits.iter().map(|edit| &edit["newText"]).collect();
         assert_eq!(new_texts, ["float", " C"]);
@@ -549,6 +562,25 @@ mod tests {
         );
         let raw = "R\"(a\n  b)\"";
         assert_eq!(with_formatting_of("\"a\"", raw, true), raw);
+    }
+
+    #[test]
+    fn leaves_comments_as_they_are() {
+        // clangd wraps what is longer than 80 columns.
+        let text = "{\n\tauto A = B(\"C D\");\n\t// E F\n\t// G\n\t/* H I */\n}";
+        let replace = |old: &str, offset: usize, length: usize, new: &str| {
+            let start = text.find(old).unwrap() + offset;
+            edit(text, start..start + length, new)
+        };
+        let mut edits = vec![
+            replace("auto", 0, 4, "float"),
+            replace("C D", 1, 1, " \"\n          \""),
+            replace("E F", 1, 1, "\n        // "),
+            replace("\n\t// G", 0, 5, " "),
+            replace("H I", 1, 1, "\n         * "),
+        ];
+        leave_out_formatting(text, &mut edits);
+        assert_eq!(edits, [replace("auto", 0, 4, "float")]);
     }
 
     #[test]
