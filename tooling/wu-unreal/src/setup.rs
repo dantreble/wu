@@ -1188,7 +1188,7 @@ fn generate_headers(project: &Project, engine: &Engine, options: &SetupOptions) 
     let output = Command::new(&script)
         .arg("-Mode=UnrealHeaderTool")
         .arg(format!(
-            "-Target={} {} Development -Project={}",
+            "-Target={} {} Development -Project=\"{}\"",
             target.name,
             options.platform.name(),
             path_string(&project.uproject)
@@ -1209,10 +1209,9 @@ fn generate_headers(project: &Project, engine: &Engine, options: &SetupOptions) 
 
 /// Most often a mistake in a header, such as an unknown specifier.
 fn first_error(printed: &str) -> Option<&str> {
-    printed
-        .lines()
-        .map(str::trim)
-        .find(|line| line.to_ascii_lowercase().contains("): error"))
+    printed.lines().map(str::trim).find(|line| {
+        line.to_ascii_lowercase().contains("): error") || line.starts_with("Unhandled exception:")
+    })
 }
 
 /// Replaces the entries this tool owns in a JSON array file (tasks.json,
