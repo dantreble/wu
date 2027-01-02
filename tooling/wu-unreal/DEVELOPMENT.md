@@ -70,7 +70,7 @@ this work.
 - **Building an Unreal project rewrites its response files** with paths under
   `Z:\UEVFS`, a drive that exists only during the build. The project, engine,
   compiler and Windows SDK are all affected. clangd reads our copies in
-  `.wu/compile-database/project` instead.
+  `.wu/compile-database/project` instead, also of the `Definitions.h` they name.
 - **`GenerateClangDatabase` always passes `-NoPCH`.** `add_precompiled_headers`
   repeats UnrealBuildTool's choice of header from `modules.json`, and uses the
   header's source because the wrappers exist only after a build.

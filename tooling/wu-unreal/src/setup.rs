@@ -182,7 +182,7 @@ fn update_compile_database(
     }
     // Also names how the database was built, so a newer wu-unreal rebuilds it.
     let mut scope_marker = format!(
-        "{}\nengine-unity\nresponse-copies\nprecompiled-headers",
+        "{}\nengine-unity\nresponse-copies-2\nprecompiled-headers",
         options.index_scope.name()
     );
     // Merging reads MSVC-style response files, which other platforms do not have.
