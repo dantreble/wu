@@ -951,6 +951,7 @@ fn reference(document: &Document, token: usize, is_certain: bool) -> Option<Refe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::code_index::resolver::{Resolver, TypeScope};
 
     const HEADER: &str = "
         class UWeapon : public UObject {
@@ -1050,6 +1051,45 @@ mod tests {
         // Its base is not indexed, so there is nothing to find.
         assert!(definition(&index, directory.path(), "Super::|Tick").is_empty());
         assert!(index.symbols_named("UHidden").is_empty());
+    }
+
+    #[test]
+    fn knows_where_a_type_needs_its_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = "namespace Chaos { struct FOnly {}; struct FBoth {}; }\n\
+                      namespace uLang { template<typename T> using TSet = TSetG<T>; }\n\
+                      struct FBoth {};\n\
+                      class AFoo { enum class EState { On }; struct FTwice {}; };\n\
+                      class ABar : public AFoo { void F(); };\n\
+                      struct FOther { struct FTwice {}; };\n\
+                      template<typename T> struct TBag { struct FItem {}; };\n\
+                      void Free() { int Here; }\n\
+                      void ABar::F() { int There; }\n";
+        let path = directory.path().join("Source/Scope.cpp");
+        let mut index = fixture(directory.path());
+        fs::write(&path, source).unwrap();
+        refresh(&mut index.indexes[0]);
+        let resolver = Resolver::new(&index);
+        let document = Document::new(normalize(&path).into(), source.as_bytes().to_vec());
+        let scope_with = |place: &str, name: &str, definitions: &[(String, u32)]| {
+            resolver.scope_of_type(&document, source.find(place).unwrap(), name, definitions)
+        };
+        let scope = |place: &str, name: &str| scope_with(place, name, &[]);
+        let scope_of_line =
+            |name: &str, line: u32| scope_with("Here", name, &[(document.path.to_string(), line)]);
+        let inside = |container: &str| TypeScope::Inside(container.to_string());
+        assert_eq!(scope_of_line("FOnly", 0), inside("Chaos"));
+        assert_eq!(scope_of_line("FBoth", 0), inside("Chaos"));
+        assert_eq!(scope_of_line("FBoth", 2), TypeScope::Visible);
+        assert_eq!(scope("Here", "FBoth"), TypeScope::Visible);
+        assert_eq!(scope("Here", "FUnknown"), TypeScope::Visible);
+        assert_eq!(scope_of_line("EState", 3), inside("AFoo"));
+        assert_eq!(scope("There", "EState"), TypeScope::Visible);
+        assert_eq!(scope_of_line("FTwice", 3), inside("AFoo"));
+        assert_eq!(scope("There", "FTwice"), TypeScope::Visible);
+        assert_eq!(scope_of_line("FItem", 6), TypeScope::Unclear);
+        // The engine's own `TSet` gets its name from a macro.
+        assert_eq!(scope_of_line("TSet", 20), TypeScope::Visible);
     }
 
     #[test]
