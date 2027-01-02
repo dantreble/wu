@@ -46699,6 +46699,120 @@ async fn test_renamed_unreal_property_offers_redirect(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_naming_fix_of_unreal_property_offers_redirect(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new(
+        Language::new(
+            LanguageConfig {
+                name: "C++".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["h".to_string()],
+                    ..LanguageMatcher::default()
+                }
+                .into(),
+                ..LanguageConfig::default()
+            },
+            None,
+        ),
+        lsp::ServerCapabilities {
+            code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![
+                    "clangd.applyRename".to_string(),
+                    "unreal.findPropertyRedirect".to_string(),
+                ],
+                ..lsp::ExecuteCommandOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    let uri = cx.buffer_lsp_url.clone();
+    let mut action_requests = cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |uri, _, _| async move {
+        Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+            lsp::CodeAction {
+                title: "change 'max_health' to 'MaxHealth'".to_string(),
+                kind: Some(lsp::CodeActionKind::QUICKFIX),
+                command: Some(lsp::Command {
+                    title: "change 'max_health' to 'MaxHealth'".to_string(),
+                    command: "clangd.applyRename".to_string(),
+                    arguments: Some(vec![serde_json::json!({
+                        "textDocument": { "uri": uri },
+                        "position": { "line": 1, "character": 4 },
+                        "newName": "MaxHealth",
+                    })]),
+                }),
+                ..lsp::CodeAction::default()
+            },
+        )]))
+    });
+    let (searches, mut received) = mpsc::unbounded();
+    let server = cx.lsp.clone();
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| {
+            let server = server.clone();
+            let uri = uri.clone();
+            let searches = searches.clone();
+            async move {
+                if params.command == "unreal.findPropertyRedirect" {
+                    searches
+                        .unbounded_send(params.arguments[0].clone())
+                        .expect("test should be running");
+                    return Ok(None);
+                }
+                let edit = lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 4), lsp::Position::new(1, 14)),
+                    new_text: "MaxHealth".to_string(),
+                };
+                server
+                    .server
+                    .request::<lsp::request::ApplyWorkspaceEdit>(
+                        lsp::ApplyWorkspaceEditParams {
+                            label: None,
+                            edit: lsp::WorkspaceEdit::new(std::collections::HashMap::from_iter([
+                                (uri, vec![edit]),
+                            ])),
+                        },
+                        DEFAULT_LSP_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .into_response()
+                    .expect("the edit should apply");
+                Ok(None)
+            }
+        });
+
+    cx.set_state("\nint ˇmax_health;\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_code_actions(
+            &ToggleCodeActions {
+                deployed_from: None,
+                quick_launch: false,
+            },
+            window,
+            cx,
+        );
+    });
+    action_requests.next().await;
+    cx.condition(|editor, _| editor.context_menu_visible())
+        .await;
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_code_action(&ConfirmCodeAction { item_ix: Some(0) }, window, cx)
+    })
+    .expect("the fix should be offered")
+    .await
+    .expect("the fix should apply");
+    cx.run_until_parked();
+
+    cx.assert_editor_state("\nint MaxHealthˇ;\n");
+    let search = received.try_recv().expect("the server should be asked");
+    assert_eq!(search["oldName"], "max_health");
+    assert_eq!(search["newName"], "MaxHealth");
+    assert_eq!(search["files"][0]["rows"], serde_json::json!([1]));
+}
+
+#[gpui::test]
 async fn test_references_leave_out_unreal_generated_code(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(

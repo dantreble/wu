@@ -18,6 +18,7 @@ mod lsp;
 mod missing_includes;
 mod missing_modules;
 mod modules;
+mod naming;
 mod new_class;
 mod project;
 mod property_redirects;
@@ -68,6 +69,10 @@ enum Commands {
         /// theirs until changed.
         #[arg(long, value_enum)]
         indexer: Option<setup::Indexer>,
+        /// Warn about C++ names that do not follow Unreal's conventions. New
+        /// projects do; others keep their choice until changed.
+        #[arg(long, value_enum)]
+        naming_warnings: Option<setup::Switch>,
         /// Also open the engine folder in the window. Needs a Wu with
         /// `language_servers_for_folders`; older ones start a second clangd for it.
         #[arg(long)]
@@ -94,6 +99,10 @@ enum Commands {
         /// theirs until changed.
         #[arg(long, value_enum)]
         indexer: Option<setup::Indexer>,
+        /// Warn about C++ names that do not follow Unreal's conventions. New
+        /// projects do; others keep their choice until changed.
+        #[arg(long, value_enum)]
+        naming_warnings: Option<setup::Switch>,
         #[arg(long, short)]
         quiet: bool,
     },
@@ -158,6 +167,7 @@ fn run(cli: Cli) -> Result<()> {
             no_compile_db,
             index,
             indexer,
+            naming_warnings,
             engine_folder,
         } => {
             let (project, engine) = load(&project)?;
@@ -175,6 +185,7 @@ fn run(cli: Cli) -> Result<()> {
                 index_scope: index,
                 quiet: false,
                 indexer,
+                naming_warnings,
             };
             // Project files first so Wu sees tasks and settings on open…
             setup::run(&project, &engine, &options)?;
@@ -198,6 +209,7 @@ fn run(cli: Cli) -> Result<()> {
             no_compile_db,
             index,
             indexer,
+            naming_warnings,
             quiet,
         } => {
             let (project, engine) = load(&project)?;
@@ -212,6 +224,7 @@ fn run(cli: Cli) -> Result<()> {
                     index_scope: index,
                     quiet,
                     indexer,
+                    naming_warnings,
                 },
             )
         }
