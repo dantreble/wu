@@ -2,7 +2,9 @@
 # Needs Inno Setup 6: winget install JRSoftware.InnoSetup
 param(
     [Parameter(Mandatory)][string]$PackageDir,
-    [Parameter(Mandatory)][string]$OutputDir
+    [Parameter(Mandatory)][string]$OutputDir,
+    # For a copy of Inno Setup outside the usual folders.
+    [string]$InnoSetupDir
 )
 $ErrorActionPreference = "Stop"
 
@@ -20,6 +22,7 @@ foreach ($file in "Wu.exe", "bin\wu.exe", "bin\wu-unreal.exe", "bin\clangd\bin\c
 $version = (Select-String -Path "$helper\Cargo.toml" -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
 
 $compiler = @(
+    if ($InnoSetupDir) { "$InnoSetupDir\ISCC.exe" }
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
     "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
