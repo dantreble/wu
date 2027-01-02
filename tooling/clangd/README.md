@@ -56,7 +56,7 @@ cmake -G Ninja -S llvm-project/llvm -B build -DCMAKE_BUILD_TYPE=Release ^
 ninja -C build clangd
 ```
 
-A full build took 79 minutes with 4 compile jobs. `MultiThreaded` links the C++ runtime
+A full build took 61 minutes with 4 compile jobs on a 6-core PC. `MultiThreaded` links the C++ runtime
 in, so that clangd starts on PCs without Microsoft's redistributable. The DIA SDK is off
 because it needs the optional ATL component.
 
