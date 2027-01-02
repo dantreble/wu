@@ -258,16 +258,20 @@ fn has_format_file(path: &Path) -> bool {
 
 /// Writes `AActor* Owner`, as Unreal does, for clangd's `AActor *Owner`.
 fn put_pointers_by_type(text: &str, edit: &mut Value) {
-    let old = range_of(text, edit).and_then(|range| text.get(range));
+    let range = range_of(text, edit);
+    let old = range.clone().and_then(|range| text.get(range));
     let new = edit.get("newText").and_then(Value::as_str);
-    let (Some(old), Some(new)) = (old, new) else {
+    let (Some(range), Some(old), Some(new)) = (range, old, new) else {
         return;
     };
     if new.trim().is_empty() {
         return;
     }
     let mut type_name = new.replace(" *", "*").replace(" &", "&");
-    if type_name.trim_end() == type_name {
+    if text[range.end..].starts_with(['*', '&']) {
+        // `auto*`
+        type_name.truncate(type_name.trim_end().len());
+    } else if type_name.trim_end() == type_name {
         type_name.push_str(&old[old.trim_end().len()..]);
     }
     edit["newText"] = json!(type_name);
@@ -549,7 +553,7 @@ mod tests {
 
     #[test]
     fn puts_pointers_by_the_type() {
-        let text = "auto Owner; auto& Item;";
+        let text = "auto Owner; auto& Item; auto* Door;";
         for (old, new, expected) in [
             ("auto ", "AActor *", "AActor* "),
             ("auto&", "AActor *&", "AActor*&"),
@@ -560,6 +564,10 @@ mod tests {
             put_pointers_by_type(text, &mut edit);
             assert_eq!(edit["newText"], expected);
         }
+        let start = text.find("auto*").unwrap();
+        let mut edit = edit(text, start..start + 4, "AActor ");
+        put_pointers_by_type(text, &mut edit);
+        assert_eq!(edit["newText"], "AActor");
     }
 
     #[test]
